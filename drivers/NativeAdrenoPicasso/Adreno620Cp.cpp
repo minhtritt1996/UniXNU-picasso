@@ -1925,7 +1925,7 @@ bool publishMetal()
     }
     accelerator->setProperty("NativeSandboxGrantProcess",
         "backboardd,SpringBoard,mediaserverd,WidgetRenderer_D,"
-        "iconservicesagent,posterboardd,Wallpaper");
+        "iconservicesagent,posterboardd,Wallpaper,com.apple.WebKit,MobileSafari");
     stage = 4;
     if (!accelerator->attach(IOService::getPlatform())) {
         accelerator->release();

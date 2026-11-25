@@ -156,6 +156,9 @@
 #define TB_HID_Y_MAX 20320
 #define TB_HID_MIRROR_X 0
 #define TB_HID_MIRROR_Y 0
+__attribute__((unused)) static int gMirrorX = TB_HID_MIRROR_X;
+__attribute__((unused)) static int gMirrorY = TB_HID_MIRROR_Y;
+__attribute__((unused)) static int gRightMirrorY = 0;
 
 // TouchBoard.h supplies the board configuration for an 18x36 NT36672C panel; refuse to build against another core.
 #if NVT_COLUMNS != 18 || NVT_ROWS != 36
@@ -230,22 +233,34 @@ static inline int tb_choose_clock(const uint64_t *level_hz, unsigned n, unsigned
 
 // Core (x = short axis, y = long axis, both 0.1 panel pixels) to the HID raw convention used by NativeHidInput.cpp.
 static inline int tb_clamp(int value, int low, int high) { return value < low ? low : value > high ? high : value; }
-static inline int tb_hid_x_from_short(int short_tenths) {
+static inline int tb_hid_x_from_short_mirrored(int short_tenths, int mirror_x) {
     long long v = tb_clamp(short_tenths, 0, TB_PANEL_SHORT_TENTHS - 1);
     v = v * TB_HID_X_MAX / TB_PANEL_SHORT_TENTHS;
-    if (TB_HID_MIRROR_X) v = TB_HID_X_MAX - 1 - v;
+    if (mirror_x) v = TB_HID_X_MAX - 1 - v;
     return tb_clamp((int)v, 0, TB_HID_X_MAX - 1);
 }
-static inline int tb_hid_y_from_long(int long_tenths) {
+static inline int tb_hid_y_from_long_mirrored(int long_tenths, int mirror_y) {
     long long v = tb_clamp(long_tenths, 0, TB_PANEL_LONG_TENTHS - 1);
     v = v * TB_HID_Y_MAX / TB_PANEL_LONG_TENTHS;
-    if (TB_HID_MIRROR_Y) v = TB_HID_Y_MAX - 1 - v;
+    if (mirror_y) v = TB_HID_Y_MAX - 1 - v;
     return tb_clamp((int)v, 0, TB_HID_Y_MAX - 1);
 }
+static inline int tb_hid_x_from_short(int short_tenths) {
+    return tb_hid_x_from_short_mirrored(short_tenths, TB_HID_MIRROR_X);
+}
+static inline int tb_hid_y_from_long(int long_tenths) {
+    return tb_hid_y_from_long_mirrored(long_tenths, TB_HID_MIRROR_Y);
+}
 struct tb_hid_point { int x, y; };
-static inline struct tb_hid_point tb_hid_from_panel(int short_tenths, int long_tenths) {
-    const struct tb_hid_point point = {tb_hid_x_from_short(short_tenths), tb_hid_y_from_long(long_tenths)};
+static inline struct tb_hid_point tb_hid_from_panel_mirrored(int short_tenths, int long_tenths, int mirror_x, int mirror_y) {
+    const struct tb_hid_point point = {
+        tb_hid_x_from_short_mirrored(short_tenths, mirror_x),
+        tb_hid_y_from_long_mirrored(long_tenths, mirror_y)
+    };
     return point;
+}
+static inline struct tb_hid_point tb_hid_from_panel(int short_tenths, int long_tenths) {
+    return tb_hid_from_panel_mirrored(short_tenths, long_tenths, TB_HID_MIRROR_X, TB_HID_MIRROR_Y);
 }
 
 #endif

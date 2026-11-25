@@ -68,6 +68,7 @@ static size_t gFirmwareSize;
 // sheng-touch-notlmm=1: the TLMM pages of the touch pins raise a synchronous external abort on this boot
 // (GPIO6 tested), so leave the pins exactly as the bootloader left them and do not touch TLMM at all.
 static bool gSkipTlmm;
+static unsigned gTouchLog = 1;
 
 
 struct Region {
@@ -509,7 +510,8 @@ bool publish(const struct nvt_contact *out, int n) {
     bool published = false;
     int xs[NVT_SLOTS], ys[NVT_SLOTS], ids[NVT_SLOTS];
     for (int i = 0; i < n && i < NVT_SLOTS; ++i) {
-        const struct tb_hid_point point = tb_hid_from_panel(out[i].x, out[i].y);
+        const int effMirrorY = (gRightMirrorY && out[i].x >= (TB_PANEL_SHORT_TENTHS / 2)) ? !gMirrorY : gMirrorY;
+        const struct tb_hid_point point = tb_hid_from_panel_mirrored(out[i].x, out[i].y, gMirrorX, effMirrorY);
         xs[i] = point.x;
         ys[i] = point.y;
         ids[i] = out[i].tracking_id;
@@ -590,7 +592,7 @@ void frameLoop(Session &s) {
     if (!pollOnly) irqArmed = armTouchIrq(s);
     printf("PICASSO_NVT stage4 loop irq=%u\n", irqArmed ? 1u : 0u);
     uint32_t seen = gIrqEvents;
-    unsigned printed = 0;
+    unsigned printed = 0, transitions = 0;
     struct nvt_contact last[NVT_REPORT_POINTS];
     int lastN = 0;
     for (;;) {
@@ -610,23 +612,32 @@ void frameLoop(Session &s) {
         if (sample < 0) { fail(50, sample); return; }
         ++native_novatek_touch_valid;
         if (sample && publish(out, n)) {
+            const bool changed = !sameFingerSet(out, n, last, lastN);
             memcpy(last, out, sizeof(out[0]) * static_cast<size_t>(n));
             lastN = n;
             ++native_novatek_touch_frames;
             native_novatek_touch_contacts = static_cast<uint32_t>(n);
             if (n > 0) {
-                const struct tb_hid_point point = tb_hid_from_panel(out[0].x, out[0].y);
+                const int effMirrorY = (gRightMirrorY && out[0].x >= (TB_PANEL_SHORT_TENTHS / 2)) ? !gMirrorY : gMirrorY;
+                const struct tb_hid_point point = tb_hid_from_panel_mirrored(out[0].x, out[0].y, gMirrorX, effMirrorY);
                 native_novatek_touch_last_x = point.x;
                 native_novatek_touch_last_y = point.y;
+                if (gTouchLog && changed) {
+                    printf("PICASSO_NVT tap px=%d/%d permille=%d/%d mirror=%d/%d\n",
+                           out[0].x / 10, out[0].y / 10,
+                           out[0].x * 1000 / TB_PANEL_SHORT_TENTHS,
+                           out[0].y * 1000 / TB_PANEL_LONG_TENTHS,
+                           gMirrorX, gMirrorY);
+                }
             }
-            if (printed < 6) {
-                printf("PICASSO_NVT report contacts=%d%s%s\n", n, n > 0 ? "" : " (lift)",
-                       n > 0 ? " first" : "");
-                ++printed;
-            }
-            if (n > 0 && printed <= 6) {
-                printf("PICASSO_NVT point id=%d x=%d y=%d\n", out[0].tracking_id, out[0].x, out[0].y);
-                ++printed;
+            // Motion must not consume the entire press/lift diagnostic budget.
+            if ((changed && transitions < 24) || (!changed && printed < 8)) {
+                if (changed) ++transitions; else ++printed;
+                printf("PICASSO_NVT report seq=%u contacts=%d transition=%u id=%d panel=%d/%d hid=%d/%d samples=%u frames=%u\n",
+                    native_touch_seq, n, changed ? 1u : 0u, n ? out[0].tracking_id : -1,
+                    n ? out[0].x : 0, n ? out[0].y : 0,
+                    n ? native_novatek_touch_last_x : 0, n ? native_novatek_touch_last_y : 0,
+                    native_novatek_touch_valid, native_novatek_touch_frames);
             }
         }
         if (!irqArmed) IOSleep(pollOnly ? 4 : 10);
@@ -689,7 +700,7 @@ bool runStage4(Session &s, unsigned stage) {
                s.chip.fwinfo_raw[16]);
     }
     if (rc && rc != NVT_ERR_FW) { fail(42, rc); return false; }
-    if (info.defaulted || info.x_num != NVT_MATRIX_COLUMNS || info.y_num != NVT_MATRIX_ROWS) {
+    if (info.defaulted || (info.x_num != 16 && info.x_num != NVT_MATRIX_COLUMNS) || info.y_num != NVT_MATRIX_ROWS) {
         // A geometry mismatch would decode the matrix with the wrong stride; refuse rather than report garbage.
         fail(43, -22);
         return false;
@@ -719,6 +730,14 @@ void probeBody(unsigned stage, const char *where) {
     unsigned notlmm = 0;
     PE_parse_boot_argn("sheng-touch-notlmm", &notlmm, sizeof notlmm);
     gSkipTlmm = notlmm != 0;
+    unsigned mx = TB_HID_MIRROR_X, my = TB_HID_MIRROR_Y, rmy = 0;
+    PE_parse_boot_argn("picasso-touch-mirror-x", &mx, sizeof mx);
+    PE_parse_boot_argn("picasso-touch-mirror-y", &my, sizeof my);
+    PE_parse_boot_argn("picasso-touch-right-mirror-y", &rmy, sizeof rmy);
+    PE_parse_boot_argn("picasso-touch-log", &gTouchLog, sizeof gTouchLog);
+    gMirrorX = mx != 0;
+    gMirrorY = my != 0;
+    gRightMirrorY = rmy != 0;
     printf("PICASSO_NVT %s start stage=%u sub=%u notlmm=%u\n", where, stage, sub, gSkipTlmm ? 1u : 0u);
     unsigned hz = TB_SPI_DEFAULT_HZ;
     PE_parse_boot_argn("sheng-touch-hz", &hz, sizeof hz);

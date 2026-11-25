@@ -21,7 +21,24 @@ struct Journal {
             if(!record.save(ops,payload,payloadBytes,scratch))return 0;
             pending=true;return 1;
         }
-        if(state!=1 || record.length!=payloadBytes || memcmp(saved,identity,identityBytes))return 0;
+        if(state!=1 || record.length!=payloadBytes)return 0;
+        if(memcmp(saved,identity,identityBytes)) {
+            // Bytes 40..48 of the identity are the GPT header and entry-array CRCs: a recovery or
+            // partition tool that rewrites the same table changes them without moving anything the
+            // Data window is addressed by. Every other field (userdata bounds, image size, region,
+            // header layout, page count, seed) must still match byte for byte or this is a different
+            // disk and the record stays untouched.
+            constexpr uint32_t crcBegin=40,crcEnd=48;
+            if(memcmp(saved,identity,crcBegin) || memcmp(saved+crcEnd,identity+crcEnd,identityBytes-crcEnd))return 0;
+            const uint32_t unchanged=picasso_record::u32(saved+identityBytes);
+            if(unchanged!=2 && (unchanged!=1 || !authorized))return 0;
+            // Re-identify the same Data with the repaired table: another `begin` would see the new
+            // CRCs on both sides, and the journal keeps its phase. Only the record slot is written.
+            picasso_record::put32(payload+identityBytes,unchanged);
+            if(!record.save(ops,payload,payloadBytes,scratch))return 0;
+            if(unchanged==2){complete=true;return 2;}
+            pending=true;return 1;
+        }
         uint32_t phase=picasso_record::u32(saved+identityBytes);
         if(phase==2){complete=true;return 2;}
         if(phase!=1 || !authorized)return 0;

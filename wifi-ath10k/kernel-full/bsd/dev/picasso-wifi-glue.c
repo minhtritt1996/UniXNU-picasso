@@ -113,11 +113,11 @@ extern void hakios_wifi_init(void);
 /* bsd_init must not block on the WiFi bring-up: the CDC console and launchd
  * start afterwards, and the self-developed stack learned this the hard way
  * (a synchronous start left no serial port at all). Delay onto a kernel
- * thread; wlan_delay_ms overrides the 150 s default for experiments. */
+ * thread; wlan_delay_ms overrides the 60 s default for experiments. */
 static void
 picasso_wlan_boot(void *argument, wait_result_t result)
 {
-	uint32_t delay_ms = 150000;
+	uint32_t delay_ms = 60000;
 
 	(void)argument;
 	(void)result;
