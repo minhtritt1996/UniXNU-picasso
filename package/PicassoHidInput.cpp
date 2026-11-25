@@ -38,6 +38,7 @@ static void (*touchSink)(void *);
 static void *touchContext;
 static int results[8];
 static unsigned autoStop;
+static unsigned swipeRequest;
 
 extern "C" void picasso_hid_content_presented(void) {
     unsigned expected = 0;
@@ -164,8 +165,8 @@ extern "C" void picasso_hid_frame_presented(void) {
 
 static void notifyPublished(void *) { native_touch_notify(); }
 
-static void publishContact(unsigned count, int y) {
-    const int x = 15240, id = 1;
+static void publishContact(unsigned count, int x, int y) {
+    const int id = 1;
     nvt_touch_publication publication = {&native_touch_seq, &native_touch_count,
         native_touch_xs, native_touch_ys, native_touch_ids, 12, notifyPublished, nullptr, &native_touch_writer_lock};
     nvt_touch_publish_if(&publication, &x, &y, &id, count, &autoStop);
@@ -213,6 +214,19 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
     static bool touchStarted, buttonsStarted, stopPrinted;
     if (ready && !touchStarted) { touchStarted = true; native_novatek_touch_probe(); }
     if (hidReady && !buttonsStarted) { buttonsStarted = true; picasso_buttons_start(); }
+    // A console request replaces any finished or stopped plan with a fresh burst.
+    const unsigned request = __atomic_exchange_n(&swipeRequest, 0u, __ATOMIC_ACQ_REL);
+    if (request && ready && !gesture.active) {
+        __atomic_store_n(&autoStop, 0u, __ATOMIC_RELEASE);
+        gesture = {};
+        gesture.horizontal = request & 0x100;
+        gesture.gap = 400;
+        gesture.arm(now, request & 0xff, 200);
+        __atomic_store_n(&planArmed, true, __ATOMIC_RELEASE);
+        stopPrinted = false;
+        IOLog("PICASSO_HID request swipes=%u horizontal=%u time_ms=%llu\n", gesture.limit,
+            gesture.horizontal ? 1u : 0u, now);
+    }
     unsigned stopped = __atomic_load_n(&autoStop, __ATOMIC_ACQUIRE);
     if (stopped && !stopPrinted) {
         stopPrinted = true;
@@ -244,6 +258,7 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
     auto action = gesture.poll(now, native_touch_hid_reports,
         __atomic_load_n(&results[6], __ATOMIC_ACQUIRE) == 0, ready);
     if (action != PicassoHidPlan::Idle) publishContact(action == PicassoHidPlan::Contact ? 1 : 0,
+        action == PicassoHidPlan::Contact ? gesture.x() : 15240,
         action == PicassoHidPlan::Contact ? gesture.y() : 1200);
     if (wasActive && !gesture.active)
         IOLog("PICASSO_HID swipe=%u reports=%u result=%x\n", gesture.sent, native_touch_hid_reports,
@@ -252,6 +267,12 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
     uint64_t deadline = 0;
     clock_interval_to_deadline(gesture.active ? 16 : 1000, kMillisecondScale, &deadline);
     thread_call_enter_delayed(inputCall, deadline);
+}
+
+extern "C" void picasso_hid_request_swipes(unsigned count, unsigned horizontal) {
+    if (!inputCall || !count) return;
+    __atomic_store_n(&swipeRequest, (count > 8 ? 8 : count) | (horizontal ? 0x100u : 0u), __ATOMIC_RELEASE);
+    thread_call_enter(inputCall);
 }
 
 extern "C" void picasso_hid_start_later(void) {

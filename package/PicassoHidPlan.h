@@ -6,7 +6,8 @@
 struct PicassoHidPlan {
     enum Action { Idle, Contact, Release };
     uint64_t due = 0, deadline = 0;
-    unsigned limit = 0, sent = 0, frame = 0, expected = 0;
+    unsigned limit = 0, sent = 0, frame = 0, expected = 0, gap = 60000;
+    bool horizontal = false;
     bool active = false, waiting = false, releasing = false, stopped = false;
 
     void stop() { stopped = true; limit = sent; }
@@ -19,9 +20,9 @@ struct PicassoHidPlan {
         if (waiting) {
             if (reports == expected && ok) {
                 waiting = false;
-                if (releasing) { active = false; releasing = false; due = now + 60000; return Idle; }
+                if (releasing) { active = false; releasing = false; due = now + gap; return Idle; }
             } else if (reports == expected || now >= deadline || !ready) {
-                if (releasing) { waiting = false; active = false; releasing = false; due = now + 60000; return Idle; }
+                if (releasing) { waiting = false; active = false; releasing = false; due = now + gap; return Idle; }
                 releasing = true; expected = reports + 1; deadline = now + 200;
                 return Release;
             } else return Idle;
@@ -42,5 +43,7 @@ struct PicassoHidPlan {
         ++frame;
         return Contact;
     }
-    int y() const { return 20100 - (18900 * (int)(frame - 1)) / 24; }
+    int y() const { return horizontal ? 10160 : 20100 - (18900 * (int)(frame - 1)) / 24; }
+    // Requested page swipes travel the long axis, right to left.
+    int x() const { return horizontal ? 25400 - (20320 * (int)(frame - 1)) / 24 : 15240; }
 };
