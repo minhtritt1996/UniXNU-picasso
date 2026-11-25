@@ -221,6 +221,8 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
         gesture = {};
         gesture.horizontal = request & 0x100;
         gesture.gap = 400;
+        gesture.step = 8;
+        gesture.frames = 50;
         gesture.arm(now, request & 0xff, 200);
         __atomic_store_n(&planArmed, true, __ATOMIC_RELEASE);
         stopPrinted = false;
@@ -265,7 +267,7 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
             __atomic_load_n(&results[6], __ATOMIC_ACQUIRE));
     if ((stopped || planArmed) && !gesture.active && gesture.sent >= gesture.limit) return;
     uint64_t deadline = 0;
-    clock_interval_to_deadline(gesture.active ? 16 : 1000, kMillisecondScale, &deadline);
+    clock_interval_to_deadline(gesture.active ? gesture.step : 1000, kMillisecondScale, &deadline);
     thread_call_enter_delayed(inputCall, deadline);
 }
 
