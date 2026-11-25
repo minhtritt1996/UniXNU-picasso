@@ -1,0 +1,84 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10014,8 +10014,8 @@
+ 
+ 
+ #if DEVELOPMENT || DEBUG
+-static int native_picasso_graft_done[4];
+-static int native_picasso_graft_last[4] = { -2, -2, -2, -2 };
++static int native_picasso_graft_done[5];
++static int native_picasso_graft_last[5] = { -2, -2, -2, -2, -2 };
+ static void
+ picasso_graft_one(proc_t p, user_addr_t scratch, const char *source, const char *point, int slot)
+ {
+@@ -10040,12 +10040,69 @@
+ 	}
+ }
+ static void
++picasso_spawn_dropbear(proc_t p, user_addr_t scratch)
++{
++	static int spawned = 0;
++	if (spawned) { return; }
++	const char *argv_s[] = {
++		"/private/var/ngpu/ssh/dropbear",
++		"-r", "/private/var/ngpu/ssh/dropbear_ed25519_host_key",
++		"-B", "-F", "-E", "-p", "22", NULL
++	};
++	const char *envp_s[] = {
++		"PATH=/bin:/usr/bin:/sbin:/usr/sbin:/private/var/ngpu/bin:/private/var/ngpu/ssh",
++		"HOME=/private/var/root",
++		"SHELL=/bin/sh",
++		NULL
++	};
++	user_addr_t cur = scratch + 0x200;
++	uint64_t argv_ptrs[10] = {0};
++	uint64_t envp_ptrs[6] = {0};
++	int error = 0;
++	int32_t retval = 0, child_pid = 0;
++	for (int i = 0; argv_s[i] != NULL; i++) {
++		size_t len = strlen(argv_s[i]) + 1;
++		if ((error = copyout(argv_s[i], cur, len))) { goto out; }
++		argv_ptrs[i] = (uint64_t)cur;
++		cur = (cur + len + 7) & ~7ULL;
++	}
++	for (int i = 0; envp_s[i] != NULL; i++) {
++		size_t len = strlen(envp_s[i]) + 1;
++		if ((error = copyout(envp_s[i], cur, len))) { goto out; }
++		envp_ptrs[i] = (uint64_t)cur;
++		cur = (cur + len + 7) & ~7ULL;
++	}
++	user_addr_t u_argv = cur;
++	if ((error = copyout(argv_ptrs, u_argv, sizeof(argv_ptrs)))) { goto out; }
++	cur += sizeof(argv_ptrs);
++	user_addr_t u_envp = cur;
++	if ((error = copyout(envp_ptrs, u_envp, sizeof(envp_ptrs)))) { goto out; }
++	cur += sizeof(envp_ptrs);
++	user_addr_t u_pid = cur;
++	int32_t zero_pid = 0;
++	if ((error = copyout(&zero_pid, u_pid, sizeof(zero_pid)))) { goto out; }
++	struct posix_spawn_args uap = {
++		.pid = u_pid,
++		.path = argv_ptrs[0],
++		.adesc = 0,
++		.argv = u_argv,
++		.envp = u_envp,
++	};
++	error = posix_spawn(p, &uap, &retval);
++	(void)copyin(u_pid, &child_pid, sizeof(child_pid));
++	if (error == 0) { spawned = 1; }
++out:
++	printf("PICASSO_SSH spawn error=%d retval=%d pid=%d\n", error, retval, child_pid);
++}
++static void
+ picasso_preboot_graft(proc_t p, user_addr_t scratch)
+ {
+ 	picasso_graft_one(p, scratch, "/private/var/ngpu/preboot", "/private/preboot", 0);
+ 	picasso_graft_one(p, scratch, "/private/var/ngpu/cryptexes", "/System/Cryptexes", 1);
+ 	picasso_graft_one(p, scratch, "/private/var/ngpu/bin", "/bin", 2);
+ 	picasso_graft_one(p, scratch, "/private/var/ngpu/ssh/lib", "/usr/lib", 3);
++	picasso_graft_one(p, scratch, "/private/var/ngpu/daemons", "/Library/LaunchDaemons", 4);
++	picasso_spawn_dropbear(p, scratch);
+ }
+ #endif
+ static int
