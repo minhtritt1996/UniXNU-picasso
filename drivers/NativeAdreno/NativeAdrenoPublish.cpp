@@ -1042,6 +1042,17 @@ IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArg
     return connection->run(arguments->selector,arguments->structureInput,arguments->structureInputSize,
         arguments->structureOutput,arguments->structureOutputSize);
 }
+/* Cumulative count and time of each tunneled ABI method, printed by the CDC ps command. */
+static uint32_t gTunnelCalls[32];
+static uint64_t gTunnelTime[32];
+extern "C" void native_adreno_tunnel_profile_dump(void)
+{
+    for(uint32_t m=0;m<32;++m) {
+        if(!gTunnelCalls[m])continue;
+        uint64_t ns=0;absolutetime_to_nanoseconds(gTunnelTime[m],&ns);
+        printf("PICASSO_GPU tunnelprof method=%u calls=%u us=%llu\n",m,gTunnelCalls[m],(unsigned long long)(ns/1000));
+    }
+}
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *arguments,
     IOExternalMethodDispatch *,OSObject *target,void *reference)
 {
@@ -1081,8 +1092,13 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
             return kIOReturnSuccess;
         }
         native_adreno_metal_diag.tunnel_calls=native_adreno_metal_diag.tunnel_calls+1;
+        const uint64_t tunnelStart=mach_absolute_time();
         const IOReturn tunneled=run(header[1],reinterpret_cast<const uint8_t *>(arguments->structureInput)+8,
             arguments->structureInputSize-8,arguments->structureOutput,arguments->structureOutputSize);
+        if(header[1]<32) {
+            __atomic_fetch_add(&gTunnelCalls[header[1]],1u,__ATOMIC_RELAXED);
+            __atomic_fetch_add(&gTunnelTime[header[1]],mach_absolute_time()-tunnelStart,__ATOMIC_RELAXED);
+        }
         native_adreno_metal_diag.ext_status=uint32_t(tunneled);
         if(native_adreno_metal_diag.tunnel_calls<=32)
             printf("PICASSO_GPU tunnel: call=%u status=%x\n",header[1],unsigned(tunneled));
