@@ -279,7 +279,7 @@ static void publishDisplayModes(IOService *display, uint32_t width, uint32_t hei
     OSDictionary *timing = OSDictionary::withCapacity(8), *horizontal = OSDictionary::withCapacity(4);
     OSDictionary *vertical = OSDictionary::withCapacity(4), *color = OSDictionary::withCapacity(8);
     OSArray *timings = OSArray::withCapacity(1), *colors = OSArray::withCapacity(1);
-    unsigned hz = 60;
+    unsigned hz = 120;
     PE_parse_boot_argn("sheng-vsync", &hz, sizeof(hz));
     if (hz != 120) hz = 60;
     const uint32_t rate = hz << 16;  // 16.16 fixed point
