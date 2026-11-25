@@ -1202,7 +1202,7 @@ public:
         directBoot=true;shownSlot=-1;
     }
     void startDirect() {
-        unsigned mode=0;PE_parse_boot_argn("sheng-dpu-scanout",&mode,sizeof mode);
+        unsigned mode=2;PE_parse_boot_argn("sheng-dpu-scanout",&mode,sizeof mode);
         if(mode<1 || !primary || !sdeEnsureMapped())return;
         if(!dpuStart()) {printf("PICASSO_DPU smmu not ready state=%x\n",gDpuState);return;}
         if(mode<2)return;
