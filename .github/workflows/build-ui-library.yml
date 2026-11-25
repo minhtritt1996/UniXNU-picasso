@@ -1,0 +1,30 @@
+name: Build UI injection library
+
+# Builds and ad-hoc signs libpicasso-sb.dylib (4 KiB code slots) with the
+# runner's iPhoneOS SDK. The library is installed on the device separately and
+# its CDHash is added to the payload trust cache locally.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Objective-C entry point under package/picasso-springboard
+        default: picasso-ui.m
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the UI library
+        run: |
+          mkdir -p out/picasso
+          python3 scripts/build-picasso-sb-inject.py \
+            "package/picasso-springboard/${{ inputs.source }}" out/picasso/libpicasso-sb.dylib
+          shasum -a 256 out/picasso/libpicasso-sb.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libpicasso-sb
+          path: out/picasso/libpicasso-sb.dylib
+          if-no-files-found: error
