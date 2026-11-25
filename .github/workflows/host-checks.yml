@@ -192,6 +192,11 @@ jobs:
           python3 scripts/check-picasso-keystore.py --output out/picasso/host-checks/keystore
           cp out/picasso/host-checks/keystore/results.json out/picasso/logs/keystore-host-check.json
 
+      - name: Check CPU frequency governor demand policy
+        run: |
+          python3 scripts/check-picasso-cpufreq.py --output out/picasso/host-checks/cpufreq
+          cp out/picasso/host-checks/cpufreq/results.json out/picasso/logs/cpufreq-host.json
+
       - name: Upload regression reports
         if: always()
         uses: actions/upload-artifact@v4
