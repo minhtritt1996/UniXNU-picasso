@@ -240,6 +240,9 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool fenceCaptured=false;
     IOTimerEventSource *fenceTimer=nullptr;
     uint64_t fenceSince=0;
+    /* sheng-dpu-preretire=1: a swap whose GPU work is still running is retired at once; its flip
+     * waits for the fence here, so the compositor builds the next frame meanwhile. */
+    bool preActive=false;int preSlot=-1;uint32_t preStride=0,preTarget=0;uint64_t preStart=0;
     unsigned directFlips=0,directMaps=0,directMapFails=0,directLatchTimeouts=0,directFallbacks=0;
     uint64_t directLatchUs=0,directLatchMax=0;
     uint64_t directLastFlip=0,directFenceUs=0,directPeriodUs=0,directLatchLastUs=0;
@@ -677,7 +680,25 @@ public:
          * waiting for the latch. */
         if(directOn && !gpuBypass && native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height) {
             if(latchRequest && !(sdeRegs[0x2000/4+0x18/4]&1u)) completeLatch();
-            if(latchRequest) {transferred=true;return;}
+            if(latchRequest || preActive) {transferred=true;return;}
+            unsigned preRetire=0;PE_parse_boot_argn("sheng-dpu-preretire",&preRetire,sizeof preRetire);
+            uint32_t submitted=0,retired=0;
+            if(preRetire==1 && fenceTimer && &native_adreno_fences && native_adreno_fences(&submitted,&retired) &&
+               int32_t(retired-submitted)<0) {
+                const int slot=directSlot(surface,memory);
+                if(slot>=0) {
+                    pendingSlot=slot;
+                    if(retireSwap(request,true)) {
+                        preActive=true;preSlot=slot;preStride=(uint32_t)sourceStride;preTarget=submitted;
+                        preStart=mach_absolute_time();fenceFor=nullptr;
+                        native_legacy_early_retires=native_legacy_early_retires+1;
+                        fenceTimer->setTimeoutUS(200);
+                        transferred=false;kickSwapQueue();
+                        return;
+                    }
+                    pendingSlot=-1;
+                }
+            }
             {
                 const uint64_t fenceStart=mach_absolute_time();
                 if(!gpuWrote(request)) {transferred=true;return;}
@@ -1194,7 +1215,28 @@ public:
         completeLatch();
     }
     static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick();}
-    void fenceTick() {transferred=false;kickSwapQueue();}
+    void fenceTick() {
+        if(preActive) {
+            uint32_t submitted=0,retired=0;
+            const bool known=&native_adreno_fences && native_adreno_fences(&submitted,&retired);
+            if(known && int32_t(retired-preTarget)<0) {fenceTimer->setTimeoutUS(200);return;}
+            uint64_t fenceNs=0;absolutetime_to_nanoseconds(mach_absolute_time()-preStart,&fenceNs);
+            sdeFlipTo(directSlots[preSlot].iova,preStride);
+            shownStride=preStride;directBoot=false;pendingSlot=preSlot;
+            latchRequest=reinterpret_cast<const OriginalLegacySwapRequest *>(this);latchNeedsFinish=false;
+            latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
+            ++directFlips;directFenceUs=fenceNs/1000;
+            const uint64_t now=mach_absolute_time();
+            if(directLastFlip){uint64_t ns=0;absolutetime_to_nanoseconds(now-directLastFlip,&ns);directPeriodUs=ns/1000;}
+            directLastFlip=now;
+            native_legacy_frame_observed(3,0,0,0,0,0);
+            preActive=false;preSlot=-1;
+            if((directFlips%30)==0)directFrameStats();
+            if((directFlips%120)==0)directStats();
+            return;
+        }
+        transferred=false;kickSwapQueue();
+    }
     /* Back to the boot loader's memory (the blank frame and the copy paths draw there). */
     void directToBoot() {
         if(!directOn || directBoot || !bootMapping)return;
@@ -1231,7 +1273,7 @@ public:
         if(latchTimer){if(loop)loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
         if(fenceTimer){if(loop)loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
         if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
-        latchRequest=nullptr;pendingSlot=-1;shownSlot=-1;directOn=false;gDirectDisplay=nullptr;
+        latchRequest=nullptr;pendingSlot=-1;shownSlot=-1;preActive=false;preSlot=-1;directOn=false;gDirectDisplay=nullptr;
     }
     void directFrameStats() {
         printf("PICASSO_DPU_FRAME n=%u period_us=%llu fence_us=%llu latch_us=%llu flips=%u\n",
