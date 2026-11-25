@@ -36,7 +36,7 @@ fresh_port || { echo 'console did not return'; exit 1; }
 stty -F "$port" raw -echo
 timeout 900 cat "$port" > "$log" 2>/dev/null &
 for _ in $(seq 1 60); do grep -aq 'PICASSO_FRAME_RATE pid=[0-9]* reason=installed' "$log" && break; sleep 2; done
-sleep 45
+sleep 120
 # A second reader on the port takes part of the output, so stop the boot
 # logger and let each command record its own window.
 kill %1 2>/dev/null; wait 2>/dev/null
