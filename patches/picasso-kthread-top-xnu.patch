@@ -1,0 +1,79 @@
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -10403,4 +10403,64 @@
+ 		}
+ 	}
+ }
++/* Kernel threads ranked by cumulative CPU time: a spinning poller shows as the
++ * thread whose time grows by about one CPU between two ps samples. Rows are
++ * gathered under the task lock and printed after it is dropped. */
++struct picasso_kthread_row {
++	uint64_t tid, mach_time, continuation, wait_event;
++	int state, sched_pri;
++	char name[24];
++};
++void picasso_kernel_thread_list(unsigned sample);
++void
++picasso_kernel_thread_list(unsigned sample)
++{
++	const unsigned limit = 768;
++	struct picasso_kthread_row *rows = kalloc_data(limit * sizeof *rows, Z_WAITOK | Z_ZERO);
++	if (rows == NULL) {
++		printf("PICASSO_KTHR begin sample=%u error=ENOMEM\n", sample);
++		return;
++	}
++	unsigned count = 0, total = 0;
++	thread_t thread;
++	task_lock(kernel_task);
++	queue_iterate(&kernel_task->threads, thread, thread_t, task_threads) {
++		++total;
++		if (count == limit) {
++			continue;
++		}
++		struct picasso_kthread_row *row = &rows[count++];
++		row->tid = thread->thread_id;
++		row->mach_time = recount_thread_time_mach(thread);
++		row->continuation = (uint64_t)VM_KERNEL_UNSLIDE(thread->continuation);
++		row->wait_event = (uint64_t)VM_KERNEL_UNSLIDE_OR_PERM(thread->wait_event);
++		row->state = thread->state;
++		row->sched_pri = thread->sched_pri;
++		char name[MAXTHREADNAMESIZE] = {};
++		thread_get_thread_name(thread, name);
++		strlcpy(row->name, name, sizeof(row->name));
++	}
++	task_unlock(kernel_task);
++	printf("PICASSO_KTHR begin sample=%u total=%u listed=%u\n", sample, total, count);
++	for (unsigned rank = 0; rank < 12; ++rank) {
++		unsigned best = count;
++		for (unsigned i = 0; i < count; ++i) {
++			if (rows[i].tid && (best == count || rows[i].mach_time > rows[best].mach_time)) {
++				best = i;
++			}
++		}
++		if (best == count) {
++			break;
++		}
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(rows[best].mach_time, &ns);
++		printf("PICASSO_KTHR top rank=%u tid=%llu ms=%llu state=%x pri=%d cont=%llx wait=%llx name=%s\n",
++		    rank + 1, (unsigned long long)rows[best].tid, (unsigned long long)(ns / 1000000),
++		    rows[best].state, rows[best].sched_pri, (unsigned long long)rows[best].continuation,
++		    (unsigned long long)rows[best].wait_event, rows[best].name);
++		rows[best].tid = 0;
++	}
++	printf("PICASSO_KTHR end sample=%u\n", sample);
++	kfree_data(rows, limit * sizeof *rows);
++}
+ #endif
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -4345,5 +4345,7 @@
+ 	}
+ 	printf("PICASSO_PS end sample=%u\n", sample);
+ 	kfree_data(rows, 256 * sizeof *rows);
++	extern void picasso_kernel_thread_list(unsigned);
++	picasso_kernel_thread_list(sample);
+ }
+ #endif

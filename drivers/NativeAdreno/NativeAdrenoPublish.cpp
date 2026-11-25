@@ -246,8 +246,11 @@ static void nativeAdrenoDvfsReport(uint64_t now,const NativeAdrenoDvfsSample &s,
     }
     gDvfsReport=now;gDvfsWall=gDvfsBusy=gDvfsCycles=0;
 }
+/* picasso-gpu-floor=N: optional lowest perf index the governor may vote. */
+static uint32_t gDvfsFloor;
 static bool nativeAdrenoDvfsVote(uint32_t target,NativeAdrenoDvfsSample &s)
 {
+    if(gDvfsFloor && target<gDvfsFloor)target=gDvfsFloor<s.count?gDvfsFloor:s.count-1;
     if(target==s.current)return true;
     if(native_adreno620_dvfs_vote(target)) {
         ++gDvfsErrors;gDvfsEnabled=false;gDvfs.invalidate();
@@ -313,6 +316,7 @@ static void nativeAdrenoDvfsStart()
     if(!native_adreno620_dvfs_read || !native_adreno620_dvfs_vote)return;
     uint32_t on=1;PE_parse_boot_argn("picasso-gpu-dcvs",&on,sizeof on);
     if(!on)return;
+    PE_parse_boot_argn("picasso-gpu-floor",&gDvfsFloor,sizeof gDvfsFloor);
     IOLockLock(g.lock);
     NativeAdrenoDvfsSample s={};
     if(!native_adreno620_dvfs_read(&s)) {
@@ -321,8 +325,8 @@ static void nativeAdrenoDvfsStart()
         thread_t thread=nullptr;
         if(kernel_thread_start(nativeAdrenoDvfs,nullptr,&thread)==KERN_SUCCESS) {
             gDvfsEnabled=true;thread_deallocate(thread);
-            printf("PICASSO_GPU dcvs: enabled=1 sample_ms=50 idle=event min_mhz=%u max_mhz=%u initial_ack_mhz=%u\n",
-                s.hz[1]/1000000,s.hz[s.count-1]/1000000,s.hz[s.current]/1000000);
+            printf("PICASSO_GPU dcvs: enabled=1 sample_ms=50 idle=event min_mhz=%u max_mhz=%u initial_ack_mhz=%u floor=%u\n",
+                s.hz[1]/1000000,s.hz[s.count-1]/1000000,s.hz[s.current]/1000000,gDvfsFloor);
         }
     }
     IOLockUnlock(g.lock);
