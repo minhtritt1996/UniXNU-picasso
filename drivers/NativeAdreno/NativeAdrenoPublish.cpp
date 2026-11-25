@@ -247,7 +247,7 @@ static void nativeAdrenoDvfsReport(uint64_t now,const NativeAdrenoDvfsSample &s,
     gDvfsReport=now;gDvfsWall=gDvfsBusy=gDvfsCycles=0;
 }
 /* picasso-gpu-floor=N: optional lowest perf index the governor may vote. */
-static uint32_t gDvfsFloor;
+static uint32_t gDvfsFloor=4;
 static bool nativeAdrenoDvfsVote(uint32_t target,NativeAdrenoDvfsSample &s)
 {
     if(gDvfsFloor && target<gDvfsFloor)target=gDvfsFloor<s.count?gDvfsFloor:s.count-1;
