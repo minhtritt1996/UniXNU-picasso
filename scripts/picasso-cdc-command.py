@@ -15,7 +15,7 @@ import time
 
 
 COMMANDS = ('help', 'status', 'ps', 'snapshot', 'save-ls', 'panic-test',
-            'reset-test', 'hang-test', 'reboot-fastboot')
+            'reset-test', 'hang-test', 'reboot-fastboot', 'swipe-x', 'swipe-y')
 
 
 def serial_ports():
