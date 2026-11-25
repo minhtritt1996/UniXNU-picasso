@@ -1,0 +1,14 @@
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -118,7 +118,9 @@
+ extern struct proc* current_proc(void);
+ 
+ /* bootarg to create lightweight corpse for thread identity lockdown */
+-TUNABLE(bool, thid_should_crash, "thid_should_crash", true);
++/* Picasso: iOS 16 WebContent sets exception ports without an identity-protected
++ * behavior; the Darwin 23 default kills it with EXCEPTION_BEHAVIOR_ENFORCE. */
++TUNABLE(bool, thid_should_crash, "thid_should_crash", false);
+ 
+ #define SET_EXCEPTION_ENTITLEMENT "com.apple.private.set-exception-port"
+ 
