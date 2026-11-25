@@ -279,7 +279,10 @@ static void publishDisplayModes(IOService *display, uint32_t width, uint32_t hei
     OSDictionary *timing = OSDictionary::withCapacity(8), *horizontal = OSDictionary::withCapacity(4);
     OSDictionary *vertical = OSDictionary::withCapacity(4), *color = OSDictionary::withCapacity(8);
     OSArray *timings = OSArray::withCapacity(1), *colors = OSArray::withCapacity(1);
-    const uint32_t rate = 60u << 16;  // 16.16 fixed point
+    unsigned hz = 60;
+    PE_parse_boot_argn("sheng-vsync", &hz, sizeof(hz));
+    if (hz != 120) hz = 60;
+    const uint32_t rate = hz << 16;  // 16.16 fixed point
     bool ok = timing && horizontal && vertical && color && timings && colors &&
         setNumber(color, "ID", 1) && setNumber(color, "PixelEncoding", 0) && setNumber(color, "Depth", 8) &&
         setNumber(color, "Colorimetry", 1) && setNumber(color, "EOTF", 1) && setNumber(color, "DynamicRange", 0) &&
@@ -293,7 +296,7 @@ static void publishDisplayModes(IOService *display, uint32_t width, uint32_t hei
         timing->setObject("HorizontalAttributes", horizontal) && timing->setObject("VerticalAttributes", vertical) &&
         timing->setObject("ColorModes", colors) && timings->setObject(timing) &&
         display->setProperty("TimingElements", timings) && display->setProperty("ColorElements", colors);
-    IOLog("PICASSO_DISPLAY modes published=%u %ux%u at 60 Hz\n", ok, width, height);
+    IOLog("PICASSO_DISPLAY modes published=%u %ux%u at %u Hz\n", ok, width, height, hz);
     OSSafeReleaseNULL(timing); OSSafeReleaseNULL(horizontal); OSSafeReleaseNULL(vertical);
     OSSafeReleaseNULL(color); OSSafeReleaseNULL(timings); OSSafeReleaseNULL(colors);
 }
