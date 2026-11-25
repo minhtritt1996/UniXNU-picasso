@@ -40,7 +40,10 @@ sleep 45
 # A second reader on the port takes part of the output, so stop the boot
 # logger and let each command record its own window.
 kill %1 2>/dev/null; wait 2>/dev/null
+# The first command after boot can arrive behind stale console bytes.
+for _ in 1 2 3; do cdc status 2 "$log.status"; grep -aq "command 'status'" "$log.status" && break; done
 cdc swipe-y 8 "$log.unlock"
+grep -aq 'swipe requested' "$log.unlock" || { echo 'unlock swipe not accepted'; exit 1; }
 for round in 1 2; do cdc swipe-x 12 "$log.swipe$round"; done
 cdc ps 4 "$log.ps"
 python3 - "$log.swipe1" "$log.swipe2" <<'PY'
