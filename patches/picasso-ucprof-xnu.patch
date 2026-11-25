@@ -95,11 +95,15 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -4347,5 +4347,7 @@
+@@ -4347,5 +4347,11 @@
  	kfree_data(rows, 256 * sizeof *rows);
  	extern void picasso_kernel_thread_list(unsigned);
  	picasso_kernel_thread_list(sample);
 +	extern void picasso_uc_profile_dump(void);
 +	picasso_uc_profile_dump();
++	extern void native_adreno_tunnel_profile_dump(void) __attribute__((weak));
++	if (&native_adreno_tunnel_profile_dump != NULL) {
++		native_adreno_tunnel_profile_dump();
++	}
  }
  #endif
