@@ -140,6 +140,13 @@ if 'picasso_graft_one' not in s and func_anchor in s and call_anchor in s:
 else:
     print('picasso-graft: anchors missing, skipped')
 PY_PREBOOT_GRAFT
+# v11/v12 hand edits on top of the inserted graft code: the dropbear SSH
+# spawn and the LaunchDaemons graft. Applied once, after the graft exists.
+V12_GRAFT="${UNIXNU_DEVICE:?UNIXNU_DEVICE names the device repository}/patches/picasso-v12-local-graft-xnu.patch"
+if ! grep -q picasso_spawn_dropbear .cache/xnu-work/bsd/kern/kern_exec.c; then
+  git -C .cache/xnu-work apply --check "$V12_GRAFT"
+  git -C .cache/xnu-work apply "$V12_GRAFT"
+fi
 # Print how bindfs decides whether a boot-time mount is allowed, and how the
 # port's own addon mount calls it: the graft needs the same path, and guessing
 # the guard costs a kernel build each time.
