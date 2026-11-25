@@ -1,0 +1,105 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -6958,6 +6958,70 @@
+ }
+ #endif
+ 
++#if DEVELOPMENT || DEBUG
++/* Time spent in each user-client method called by backboardd, the render server: the CDC ps
++ * command prints the costliest (class, selector) pairs, so two samples give per-frame cost. */
++struct picasso_uc_profile_row {
++	const char *name;
++	uint32_t selector, count;
++	uint64_t mach_time;
++};
++static struct picasso_uc_profile_row picasso_uc_profile[64];
++static int picasso_uc_profile_pid = -1, picasso_uc_profile_match;
++static void
++picasso_uc_profile_note(const char *name, uint32_t selector, uint64_t elapsed)
++{
++	const int pid = proc_selfpid();
++	if (pid != picasso_uc_profile_pid) {
++		char caller[32] = {};
++		proc_name(pid, caller, sizeof(caller));
++		picasso_uc_profile_match = !strcmp(caller, "backboardd");
++		picasso_uc_profile_pid = pid;
++	}
++	if (!picasso_uc_profile_match) {
++		return;
++	}
++	for (unsigned i = 0; i < 64; ++i) {
++		struct picasso_uc_profile_row *row = &picasso_uc_profile[i];
++		if (row->name == NULL) {
++			const char *expected = NULL;
++			if (__atomic_compare_exchange_n(&row->name, &expected, name, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++				row->selector = selector;
++			}
++		}
++		if (row->name == name && row->selector == selector) {
++			__atomic_fetch_add(&row->count, 1u, __ATOMIC_RELAXED);
++			__atomic_fetch_add(&row->mach_time, elapsed, __ATOMIC_RELAXED);
++			return;
++		}
++	}
++}
++extern "C" void picasso_uc_profile_dump(void);
++void
++picasso_uc_profile_dump(void)
++{
++	unsigned char shown[64] = {};
++	for (unsigned rank = 0; rank < 12; ++rank) {
++		unsigned best = 64;
++		for (unsigned i = 0; i < 64; ++i) {
++			if (!shown[i] && picasso_uc_profile[i].name &&
++			    (best == 64 || picasso_uc_profile[i].mach_time > picasso_uc_profile[best].mach_time)) {
++				best = i;
++			}
++		}
++		if (best == 64) {
++			break;
++		}
++		shown[best] = 1;
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(picasso_uc_profile[best].mach_time, &ns);
++		printf("PICASSO_UCPROF rank=%u us=%llu calls=%u sel=%u class=%s\n", rank + 1,
++		    (unsigned long long)(ns / 1000), picasso_uc_profile[best].count,
++		    picasso_uc_profile[best].selector, picasso_uc_profile[best].name);
++	}
++}
++#endif
++
+ IOReturn
+ IOUserClient::callExternalMethod(uint32_t selector, IOExternalMethodArguments * args)
+ {
+@@ -7028,6 +7092,9 @@
+ #endif
+ /* PICASSO_IOS16_ABI_PRE_END */
+ 
++#if DEVELOPMENT || DEBUG
++	const uint64_t picassoCallStart = mach_absolute_time();
++#endif
+ 	ipcEnter(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 	if (uc2022) {
+ 		ret = ((IOUserClient2022 *) this)->externalMethod(selector, (IOExternalMethodArgumentsOpaque *) args);
+@@ -7035,6 +7102,9 @@
+ 		ret = externalMethod(selector, args);
+ 	}
+ 	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
++#if DEVELOPMENT || DEBUG
++	picasso_uc_profile_note(getMetaClass()->getClassName(), selector, mach_absolute_time() - picassoCallStart);
++#endif
+ /* PICASSO_IOS16_ABI_POST_BEGIN */
+ #if DEVELOPMENT || DEBUG
+ 	if (picassoSwap) {
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -4347,5 +4347,7 @@
+ 	kfree_data(rows, 256 * sizeof *rows);
+ 	extern void picasso_kernel_thread_list(unsigned);
+ 	picasso_kernel_thread_list(sample);
++	extern void picasso_uc_profile_dump(void);
++	picasso_uc_profile_dump();
+ }
+ #endif
