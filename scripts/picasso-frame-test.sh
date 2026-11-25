@@ -44,6 +44,8 @@ kill %1 2>/dev/null; wait 2>/dev/null
 for _ in 1 2 3; do cdc status 2 "$log.status"; grep -aq "command 'status'" "$log.status" && break; done
 cdc swipe-y 8 "$log.unlock"
 grep -aq 'swipe requested' "$log.unlock" || { echo 'unlock swipe not accepted'; exit 1; }
+# The first burst after boot wakes the compositor; measure from the second.
+cdc swipe-y 8 "$log.warm"
 for round in 1 2; do cdc swipe-x 12 "$log.swipe$round"; done
 cdc ps 4 "$log.ps"
 python3 - "$log.swipe1" "$log.swipe2" <<'PY'
