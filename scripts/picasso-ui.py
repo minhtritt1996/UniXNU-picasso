@@ -453,8 +453,20 @@ def type_text(ui, text, delay_ms=130):
     return count
 
 
+def picasso_default_port():
+    import glob
+    ports = sorted(glob.glob('/dev/ttyACM*'))
+    return ports[0] if ports else '/dev/ttyACM0'
+
+
 def add_serial_args(parser):
-    parser.add_argument('--port', default='/dev/ttyACM0')
+    parser.add_argument('--port', default=None)
+
+
+def resolve_port(args):
+    if getattr(args, 'port', None):
+        return args.port
+    return picasso_default_port()
 
 
 def main(argv=None):
@@ -489,7 +501,7 @@ def main(argv=None):
     p.add_argument('--save-last', type=Path)
     args = parser.parse_args(argv)
     try:
-        with PicassoUI(args.port) as ui:
+        with PicassoUI(resolve_port(args)) as ui:
             if args.cmd == 'shot':
                 w, h, size = ui.shot(args.output, args.scale, args.timeout)
                 print(f'saved {args.output} {w}x{h} rgb565le {size} bytes{("; " + ui.last_shot_source) if ui.last_shot_source else ""}')
