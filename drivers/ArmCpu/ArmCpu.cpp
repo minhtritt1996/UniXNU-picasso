@@ -198,7 +198,7 @@ static bool gRemoteGic = false; // sheng-smp-gic=1: the boot CPU prepares a new 
 // then enabled. The handler runs in the primary interrupt context, before the EOI, and must clear a level source.
 // An SPI without a handler is counted and disabled instead of being acknowledged forever.
 #define ARMCPU_SPI_SLOTS 16
-struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count; volatile bool active;};
+struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile uint64_t count;};
 static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
 static volatile uint32_t gSpiUsed = 0;
 static uint64_t gBootAffinity = 0;
@@ -700,7 +700,7 @@ void ArmCpu::interrupt (void)
       ArmCpuSpi *spi = nullptr;
       const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
       for (uint32_t slot = 0; intid >= 32 && slot < used && spi == nullptr; slot++) {
-        if (__atomic_load_n (&gSpi[slot].active, __ATOMIC_ACQUIRE) && gSpi[slot].id == intid) { spi = &gSpi[slot]; }
+        if (gSpi[slot].id == intid) { spi = &gSpi[slot]; }
       }
       if (spi != nullptr) {
         armcpu_irq_phase = 7;
@@ -900,17 +900,10 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
   if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
-  ArmCpuSpi *slot = nullptr;
-  bool fresh = false;
-  for (uint32_t index = 0; index < used; index++) {
-    if (__atomic_load_n (&gSpi[index].active, __ATOMIC_ACQUIRE) && gSpi[index].id == intid) { return kIOReturnExclusiveAccess; }
-    if (!__atomic_load_n (&gSpi[index].active, __ATOMIC_ACQUIRE) && slot == nullptr) { slot = &gSpi[index]; }
+  for (uint32_t slot = 0; slot < used; slot++) {
+    if (gSpi[slot].id == intid) { return kIOReturnExclusiveAccess; }
   }
-  if (slot == nullptr) {
-    if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
-    slot = &gSpi[used];
-    fresh = true;
-  }
+  if (used >= ARMCPU_SPI_SLOTS) { return kIOReturnNoResources; }
   const uint32_t word = (intid / 32) * 4, bit = 1U << (intid % 32);
   write32 (gDist, 0x180 + word, bit); // ICENABLER while it is reconfigured
   if (!waitClear (gDist, 0, 1U << 31)) { return kIOReturnTimeout; }
@@ -919,9 +912,8 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
   const unsigned cfg = 0xc00 + (intid / 16) * 4, shift = (intid % 16) * 2 + 1;
   write32 (gDist, cfg, (read32 (gDist, cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift));
   *reinterpret_cast<volatile uint64_t *> (gDist + gicdRouterOffset (intid)) = gicdRouteFromAffinity (gBootAffinity);
-  *slot = {intid, handler, context, 0, false};
-  if (fresh) { __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE); }
-  __atomic_store_n (&slot->active, true, __ATOMIC_RELEASE);
+  gSpi[used] = {intid, handler, context, 0};
+  __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
   __asm__ volatile ("dsb sy" ::: "memory");
   write32 (gDist, 0x100 + word, bit); // ISENABLER
   if (readback != nullptr) {
@@ -930,40 +922,6 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
                 (static_cast<uint32_t> (*reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid)) << 8);
   }
   if (router != nullptr) { *router = *reinterpret_cast<volatile uint64_t *> (gDist + gicdRouterOffset (intid)); }
-  return kIOReturnSuccess;
-}
-
-static bool spiValid (uint32_t intid)
-{
-  return gDist != 0 && armcpu_gic_ready != 0 && intid >= 32 && intid < 1020;
-}
-
-extern "C" IOReturn armcpu_spi_mask (uint32_t intid)
-{
-  if (!spiValid (intid)) { return kIOReturnNotReady; }
-  write32 (gDist, 0x180 + 4 * (intid / 32), 1U << (intid % 32));
-  __asm__ volatile ("dsb sy" ::: "memory");
-  return kIOReturnSuccess;
-}
-
-extern "C" IOReturn armcpu_spi_unmask (uint32_t intid)
-{
-  if (!spiValid (intid)) { return kIOReturnNotReady; }
-  write32 (gDist, 0x100 + 4 * (intid / 32), 1U << (intid % 32));
-  __asm__ volatile ("dsb sy" ::: "memory");
-  return kIOReturnSuccess;
-}
-
-extern "C" IOReturn armcpu_spi_detach (uint32_t intid)
-{
-  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
-  ArmCpuSpi *spi = nullptr;
-  for (uint32_t slot = 0; slot < used; slot++) {
-    if (__atomic_load_n (&gSpi[slot].active, __ATOMIC_ACQUIRE) && gSpi[slot].id == intid) { spi = &gSpi[slot]; }
-  }
-  if (spi == nullptr) { return kIOReturnNotFound; }
-  armcpu_spi_mask (intid);
-  __atomic_store_n (&spi->active, false, __ATOMIC_RELEASE);
   return kIOReturnSuccess;
 }
 

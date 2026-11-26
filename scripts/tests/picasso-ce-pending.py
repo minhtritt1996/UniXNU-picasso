@@ -1,78 +1,77 @@
-"""Compile the board CE interrupt bridge with a fake distributor and check the GIC wiring."""
+"""Compile the Picasso synthetic CE interrupt bridge and check the ath10k DDR gate."""
 from pathlib import Path
 import subprocess
 import tempfile
 
-
 root = Path(__file__).resolve().parents[2]
-cpu = (root / "drivers/ArmCpu/ArmCpu.cpp").read_text()
 wifi = (root / "wifi-ath10k/kernel-full/bsd/dev/picasso-wifi-glue.c").read_text()
-assert "armcpu_spi_pending" not in wifi
-assert "gic_poll" not in wifi
-assert "__atomic_load_n (&gSpi[slot].active, __ATOMIC_ACQUIRE)" in cpu
-mask = cpu.index("extern \"C\" IOReturn armcpu_spi_mask")
-unmask = cpu.index("extern \"C\" IOReturn armcpu_spi_unmask")
-detach = cpu.index("extern \"C\" IOReturn armcpu_spi_detach")
-assert "0x180 + 4 * (intid / 32)" in cpu[mask:unmask]
-assert "0x100 + 4 * (intid / 32)" in cpu[unmask:detach]
-assert "__atomic_store_n (&spi->active, false" in cpu[detach:]
-start = wifi.index("extern int armcpu_spi_attach")
-bridge = wifi[start:]
-fixture = r"""
+patch = (root / "wifi-ath10k/wifi/lx/ath10k/patches/icnss-bootstrap.patch").read_text()
+assert "armcpu_spi_attach" not in wifi
+assert "ath10k_snoc_ce_ring_advanced" in patch
+assert patch.index("!ath10k_snoc_ce_ring_advanced") < patch.index("ath10k_ce_disable_interrupt(ar, ce_id)", patch.index("ath10k_snoc_ce_ring_advanced"))
+assert "READ_ONCE(ce->vaddr_rri[ce_id])" in patch
+assert "CE_DDR_RRI_MASK" in patch and "CE_DDR_DRRI_SHIFT" in patch
+start = wifi.index("#define GIC_POLL_SLOTS")
+end = wifi.index("hakios_get_laa_mac", start) if "hakios_get_laa_mac" in wifi[start:] else len(wifi)
+bridge = wifi[start:end]
+fixture = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 typedef int kern_return_t;
+typedef void *thread_t;
+typedef int wait_result_t;
 #define KERN_SUCCESS 0
 #define KERN_INVALID_ARGUMENT 4
 #define KERN_RESOURCE_SHORTAGE 6
 #define KERN_FAILURE 5
-"""
-fixture += bridge
-fixture += r"""
-static void (*board_handler)(void *);
-static void *board_context;
-static int attach_calls, mask_calls, unmask_calls, detach_calls, attach_error;
-static bool attached_edge;
-int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
-    uint32_t *readback, uint64_t *router)
+#define THREAD_NULL 0
+#define NSEC_PER_USEC 1000
+#define __unused
+static int thread_starts, thread_names, thread_deallocations, delays;
+static kern_return_t kernel_thread_start(void (*entry)(void *, wait_result_t), void *argument, thread_t *out)
 {
-    assert(intid >= 448 && intid <= 449 && handler && context && readback && router);
-    ++attach_calls; attached_edge = edge; board_handler = handler; board_context = context;
-    *readback = 3 | (edge ? 4 : 0); *router = 0x101;
-    return attach_error;
+    assert(entry && !argument && out);
+    ++thread_starts;
+    *out = (thread_t)(uintptr_t)1;
+    return KERN_SUCCESS;
 }
-int armcpu_spi_mask(uint32_t intid) { assert(intid >= 448 && intid <= 449); ++mask_calls; return 0; }
-int armcpu_spi_unmask(uint32_t intid) { assert(intid >= 448 && intid <= 449); ++unmask_calls; return 0; }
-int armcpu_spi_detach(uint32_t intid) { assert(intid >= 448 && intid <= 449); ++detach_calls; return 0; }
-uint64_t armcpu_spi_count(uint32_t intid) { assert(intid >= 448 && intid <= 449); return 17; }
-static int fired;
-static void fire(void *context, uint32_t intid)
+static void thread_set_thread_name(thread_t thread, const char *name) { assert(thread); assert(name); ++thread_names; }
+static void thread_deallocate(thread_t thread) { assert(thread); ++thread_deallocations; }
+static void delay_for_interval(uint32_t interval, uint32_t scale) { assert(interval == 1000 && scale == NSEC_PER_USEC); ++delays; }
+'''
+fixture += bridge
+fixture += r'''
+static int fired_context, fired_intid;
+static void handler(void *context, uint32_t intid)
 {
-    assert(context == (void *)0x1234 && intid == 448);
-    ++fired;
+    fired_context += context == (void *)0x1234;
+    fired_intid += intid == 448;
 }
 int main(void)
 {
-    assert(gic_v3_spi_attach(448, false, fire, (void *)0x1234) == KERN_SUCCESS);
-    assert(attach_calls == 1 && !attached_edge);
-    board_handler(board_context);
-    assert(fired == 1 && gic_v3_spi_count(448) == 17);
-    assert(gic_v3_spi_attach(448, false, fire, (void *)0x1234) == KERN_RESOURCE_SHORTAGE);
+    assert(gic_v3_spi_attach(448, false, handler, (void *)0x1234) == KERN_SUCCESS);
+    assert(thread_starts == 1 && thread_names == 1 && thread_deallocations == 1);
+    assert(gic_v3_spi_count(448) == 0);
+    struct gic_poll_slot *slot = gic_poll_find(448);
+    assert(slot && slot->enabled && slot->handler == handler);
+    slot->handler(slot->context, slot->intid);
+    assert(fired_context == 1 && fired_intid == 1);
     gic_v3_spi_mask(448);
+    assert(!slot->enabled);
     gic_v3_spi_unmask(448);
-    assert(mask_calls == 1 && unmask_calls == 1);
+    assert(slot->enabled);
     gic_v3_spi_detach(448);
-    assert(detach_calls == 1);
-    attach_error = 22;
-    assert(gic_v3_spi_attach(449, true, fire, (void *)0x1234) == KERN_FAILURE);
+    assert(!slot->enabled && !slot->handler && slot->intid == 0);
+    assert(gic_v3_spi_count(448) == 0);
+    assert(gic_v3_spi_attach(448, false, handler, (void *)0x1234) == KERN_SUCCESS);
     return 0;
 }
-"""
+'''
 with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp) / "ce-irq"
     subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", binary],
                    input=fixture, text=True, check=True)
     subprocess.run([binary], check=True)
-print("PASS: level-SPI bridge, mask/unmask/detach plumbing, attach failure cleanup, and no timer-driven CE dispatch")
+print("PASS: synthetic CE bridge and ath10k DDR ring-advance gate are present")

@@ -34,7 +34,58 @@
  	}
 --- a/ath10k/snoc.c
 +++ b/ath10k/snoc.c
-@@ -1608,6 +1608,21 @@
+@@ -1224,6 +1224,38 @@
+ 	return -EINVAL;
+ }
+ 
++#ifdef __FreeBSD__
++static bool ath10k_snoc_ce_ring_advanced(struct ath10k *ar, int ce_id)
++{
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++	struct ath10k_ce_pipe *pipe;
++	u32 rri;
++
++	if (!ce->vaddr_rri || ce_id < 0 || ce_id >= CE_COUNT)
++		return false;
++
++	pipe = &ce->ce_states[ce_id];
++	rri = READ_ONCE(ce->vaddr_rri[ce_id]);
++
++	if (pipe->src_ring) {
++		u32 srri = (rri & CE_DDR_RRI_MASK) & pipe->src_ring->nentries_mask;
++
++		if (srri != pipe->src_ring->sw_index)
++			return true;
++	}
++
++	if (pipe->dest_ring) {
++		u32 drri = (rri >> CE_DDR_DRRI_SHIFT) & CE_DDR_RRI_MASK;
++
++		drri &= pipe->dest_ring->nentries_mask;
++		if (drri != pipe->dest_ring->sw_index)
++			return true;
++	}
++
++	return false;
++}
++#endif
++
+ static irqreturn_t ath10k_snoc_per_engine_handler(int irq, void *arg)
+ {
+ 	struct ath10k *ar = arg;
+@@ -1235,6 +1267,11 @@
+ 			    ce_id);
+ 		return IRQ_HANDLED;
+ 	}
++
++#ifdef __FreeBSD__
++	if (!ath10k_snoc_ce_ring_advanced(ar, ce_id))
++		return IRQ_HANDLED;
++#endif
+ 
+ 	ath10k_ce_disable_interrupt(ar, ce_id);
+ 	set_bit(ce_id, ar_snoc->pending_ce_irqs);
+@@ -1608,6 +1645,21 @@
  	return 0;
  }
  
@@ -56,7 +107,7 @@
  static int ath10k_fw_init(struct ath10k *ar)
  {
  	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
-@@ -1712,6 +1727,8 @@
+@@ -1712,6 +1764,8 @@
  
  	return 0;
  }
