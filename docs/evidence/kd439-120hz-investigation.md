@@ -119,3 +119,19 @@ Key measurements:
 Harness confound noted: synthetic 280ms swipes complete in ~1.3s (input injection pacing bottleneck in the worker/thread-call design, not submitReport itself at 85-201us). First-contact measurements remain valid.
 
 Mission dispatched (W22): probe validation rules empirically (passing vs failing input words), implement offset-aware expansion, validate with inputflip harness, integrate through correct patch flow.
+
+## 2026-11-26 final stretch — fastcreate root cause repaired (W22), both fixes integrated
+
+Root cause of selector-6 failures found in the IOSurface binary itself: iPadOS17 client-memory validation forms the END of the validated span from the UNALIGNED input address plus the already rounded span — over-validating by the leading page offset. Sporadic rejection happens when the inflated end crosses a VM region boundary. Not an input-shape problem at all.
+
+Fix: four-byte candidate-only prelink adaptation in scripts/prelink-picasso.py — end calculation now uses the aligned base (add x2,x9,x1 instead of add x2,x9,x8). Fully audited with reproducibility checks, one instruction scope, original kernelcache never mutated.
+
+Hardware validation (kernel be929e96, boot.img 3eedb645):
+- 158/158 selector-6 probes ret=0, zero e00002c2 failures
+- 31 unaligned fast-create addresses all pass, including the exact historically failing shapes
+- rendered content normal, no black surfaces, no wrapping
+- rejected path documented: input-mutation retry modes; plain zeroing corrupts (compositor owns backing writes)
+
+Integrated into main. Validated release image: release/boot-w22-final.img (sha256 3eedb645...) — contains BOTH the GPU interrupt fix and the fastcreate repair.
+
+Residual under investigation (W23): no-flip gaps up to 1.8s and inputflip latencies up to 518ms persist, but measurement-validity caveat — gaps during legitimately static content are not user-visible hitches; synthetic input pauses mid-gesture confound the stall count. Attribution phase: IO/APFS blockage vs CPU scheduling vs allocation stalls, correlated against active-motion windows only.
