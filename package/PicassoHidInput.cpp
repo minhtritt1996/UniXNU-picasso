@@ -254,9 +254,19 @@ static bool queueUiRequest(unsigned type, unsigned x1, unsigned y1, unsigned x2,
 }
 
 static void inputTick(thread_call_param_t, thread_call_param_t) {
-    static bool attempted;
-    if (!attempted) { attempted = true; attachInput(); }
-    if (!inputDevice) return;
+    if (!inputDevice) {
+        // IOHIDResource normally appears after the display probe that creates
+        // this worker. A one-shot attach therefore loses the entire console
+        // input path on slower boots; keep a one-second retry heartbeat until
+        // the owned device starts.
+        attachInput();
+        if (!inputDevice) {
+            uint64_t retry = 0;
+            clock_interval_to_deadline(1000, kMillisecondScale, &retry);
+            thread_call_enter_delayed(inputCall, retry);
+            return;
+        }
+    }
     const uint64_t now = milliseconds();
     const bool hidReady = __atomic_load_n(&native_hid_input_events[3], __ATOMIC_ACQUIRE) &&
         __atomic_load_n(&results[3], __ATOMIC_ACQUIRE) == 1;
@@ -306,7 +316,13 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
         // The physical report replaces virtual fingers; do not lift the user's contact.
         gesture = {}; uiGesture = {}; clearUiRequest(); return;
     }
-    if (stopped) { gesture.stop(); uiGesture.stop(); }
+    if (stopped == 1) {
+        // Visible content only ends the automatic boot navigation. Explicit
+        // console taps exist to change visible content and must survive it.
+        gesture.stop();
+    } else if (stopped) {
+        gesture.stop(); uiGesture.stop();
+    }
     if (!stopped && !planArmed && ready && __atomic_load_n(&presented, __ATOMIC_RELAXED) >= 2) {
         unsigned count = 0;
         PE_parse_boot_argn("offline-hid-auto-home-count", &count, sizeof(count));
@@ -341,8 +357,9 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
             uiGestureType == 1 ? "tap" : "swipe", native_touch_hid_reports,
             __atomic_load_n(&results[6], __ATOMIC_ACQUIRE));
     const bool uiPending = __atomic_load_n(&uiRequestValid, __ATOMIC_ACQUIRE) != 0;
-    if ((stopped || planArmed) && !gesture.active && gesture.sent >= gesture.limit &&
-        !uiGesture.active && !uiPending) return;
+    // Keep a one-second heartbeat even when idle. thread_call_enter() does not
+    // necessarily accelerate an already delayed call, and this also lets the
+    // worker recover readiness transitions without depending on console timing.
     uint64_t deadline = 0;
     const unsigned delay = gesture.active ? gesture.step : uiGesture.active ? uiGesture.step : uiPending ? 100 : 1000;
     clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
