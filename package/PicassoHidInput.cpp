@@ -39,6 +39,14 @@ static void *touchContext;
 static int results[8];
 static unsigned autoStop;
 static unsigned swipeRequest;
+struct PicassoUiRequest {
+    unsigned type, x1, y1, x2, y2, ms;
+};
+static volatile uint32_t uiRequestLock;
+static volatile uint32_t uiRequestValid;
+static PicassoUiRequest uiRequest;
+static PicassoHidPlan uiGesture;
+static unsigned uiGestureType;
 
 extern "C" void picasso_hid_content_presented(void) {
     unsigned expected = 0;
@@ -203,6 +211,48 @@ static void attachInput() {
     OSSafeReleaseNULL(resource); OSSafeReleaseNULL(matching);
 }
 
+static bool takeUiRequest(PicassoUiRequest *out) {
+    for (unsigned spin = 0; spin < 1000; ++spin) {
+        uint32_t expected = 0;
+        if (!__atomic_compare_exchange_n(&uiRequestLock, &expected, 1, false,
+            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        const bool valid = __atomic_load_n(&uiRequestValid, __ATOMIC_RELAXED) != 0;
+        if (valid) {
+            *out = uiRequest;
+            __atomic_store_n(&uiRequestValid, 0u, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&uiRequestLock, 0u, __ATOMIC_RELEASE);
+        return valid;
+    }
+    return false;
+}
+
+static void clearUiRequest() {
+    for (unsigned spin = 0; spin < 1000; ++spin) {
+        uint32_t expected = 0;
+        if (!__atomic_compare_exchange_n(&uiRequestLock, &expected, 1, false,
+            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        __atomic_store_n(&uiRequestValid, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&uiRequestLock, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+}
+
+static bool queueUiRequest(unsigned type, unsigned x1, unsigned y1, unsigned x2, unsigned y2, unsigned ms) {
+    if (!inputCall || !type || type > 2 || !ms || ms > 2000) return false;
+    for (unsigned spin = 0; spin < 1000; ++spin) {
+        uint32_t expected = 0;
+        if (!__atomic_compare_exchange_n(&uiRequestLock, &expected, 1, false,
+            __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) continue;
+        uiRequest = {type, x1, y1, x2, y2, ms};
+        __atomic_store_n(&uiRequestValid, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&uiRequestLock, 0u, __ATOMIC_RELEASE);
+        thread_call_enter(inputCall);
+        return true;
+    }
+    return false;
+}
+
 static void inputTick(thread_call_param_t, thread_call_param_t) {
     static bool attempted;
     if (!attempted) { attempted = true; attachInput(); }
@@ -229,6 +279,23 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
         IOLog("PICASSO_HID request swipes=%u horizontal=%u time_ms=%llu\n", gesture.limit,
             gesture.horizontal ? 1u : 0u, now);
     }
+    if (__atomic_load_n(&uiRequestValid, __ATOMIC_ACQUIRE) && ready && !gesture.active && !uiGesture.active) {
+        PicassoUiRequest next = {};
+        if (takeUiRequest(&next)) {
+            __atomic_store_n(&autoStop, 0u, __ATOMIC_RELEASE);
+            uiGesture = {};
+            uiGestureType = next.type;
+            if (next.type == 1) {
+                next.x2 = next.x1; next.y2 = next.y1;
+            }
+            uiGesture.armCartesian(now,
+                picasso_ui_touch_x(next.x1), picasso_ui_touch_y(next.y1),
+                picasso_ui_touch_x(next.x2), picasso_ui_touch_y(next.y2), next.ms);
+            stopPrinted = false;
+            IOLog("PICASSO_HID ui %s x=%u y=%u x2=%u y2=%u ms=%u time_ms=%llu\n",
+                next.type == 1 ? "tap" : "swipe", next.x1, next.y1, next.x2, next.y2, next.ms, now);
+        }
+    }
     unsigned stopped = __atomic_load_n(&autoStop, __ATOMIC_ACQUIRE);
     if (stopped && !stopPrinted) {
         stopPrinted = true;
@@ -237,9 +304,9 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
     }
     if (stopped == 2) {
         // The physical report replaces virtual fingers; do not lift the user's contact.
-        gesture = {}; return;
+        gesture = {}; uiGesture = {}; clearUiRequest(); return;
     }
-    if (stopped) gesture.stop();
+    if (stopped) { gesture.stop(); uiGesture.stop(); }
     if (!stopped && !planArmed && ready && __atomic_load_n(&presented, __ATOMIC_RELAXED) >= 2) {
         unsigned count = 0;
         PE_parse_boot_argn("offline-hid-auto-home-count", &count, sizeof(count));
@@ -256,19 +323,38 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
         IOLog("PICASSO_HID plan armed time_ms=%llu home=%u swipe=%u home_delay_s=%u swipe_delay_s=%u\n",
             now, homeLimit, gesture.limit, homeDelay, swipeDelay);
     }
+    const bool reportOk = __atomic_load_n(&results[6], __ATOMIC_ACQUIRE) == 0;
     bool wasActive = gesture.active;
-    auto action = gesture.poll(now, native_touch_hid_reports,
-        __atomic_load_n(&results[6], __ATOMIC_ACQUIRE) == 0, ready);
+    auto action = gesture.poll(now, native_touch_hid_reports, reportOk, ready);
     if (action != PicassoHidPlan::Idle) publishContact(action == PicassoHidPlan::Contact ? 1 : 0,
         action == PicassoHidPlan::Contact ? gesture.x() : 15240,
         action == PicassoHidPlan::Contact ? gesture.y() : 1200);
     if (wasActive && !gesture.active)
         IOLog("PICASSO_HID swipe=%u reports=%u result=%x\n", gesture.sent, native_touch_hid_reports,
             __atomic_load_n(&results[6], __ATOMIC_ACQUIRE));
-    if ((stopped || planArmed) && !gesture.active && gesture.sent >= gesture.limit) return;
+    const bool uiWasActive = uiGesture.active;
+    auto uiAction = uiGesture.poll(now, native_touch_hid_reports, reportOk, ready);
+    if (uiAction != PicassoHidPlan::Idle) publishContact(uiAction == PicassoHidPlan::Contact ? 1 : 0,
+        uiGesture.x(), uiGesture.y());
+    if (uiWasActive && !uiGesture.active)
+        IOLog("PICASSO_HID ui %s complete reports=%u result=%x\n",
+            uiGestureType == 1 ? "tap" : "swipe", native_touch_hid_reports,
+            __atomic_load_n(&results[6], __ATOMIC_ACQUIRE));
+    const bool uiPending = __atomic_load_n(&uiRequestValid, __ATOMIC_ACQUIRE) != 0;
+    if ((stopped || planArmed) && !gesture.active && gesture.sent >= gesture.limit &&
+        !uiGesture.active && !uiPending) return;
     uint64_t deadline = 0;
-    clock_interval_to_deadline(gesture.active ? gesture.step : 1000, kMillisecondScale, &deadline);
+    const unsigned delay = gesture.active ? gesture.step : uiGesture.active ? uiGesture.step : uiPending ? 100 : 1000;
+    clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
     thread_call_enter_delayed(inputCall, deadline);
+}
+
+extern "C" unsigned picasso_hid_request_tap(unsigned x, unsigned y, unsigned holdMs) {
+    return queueUiRequest(1, x, y, x, y, holdMs ? holdMs : 60) ? 1u : 0u;
+}
+
+extern "C" unsigned picasso_hid_request_swipe(unsigned x1, unsigned y1, unsigned x2, unsigned y2, unsigned ms) {
+    return queueUiRequest(2, x1, y1, x2, y2, ms) ? 1u : 0u;
 }
 
 extern "C" void picasso_hid_request_swipes(unsigned count, unsigned horizontal) {

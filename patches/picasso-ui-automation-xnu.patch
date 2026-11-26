@@ -1,0 +1,280 @@
+--- a/bsd/dev/picasso_usb.c
++++ b/bsd/dev/picasso_usb.c
+@@ -2621,6 +2621,221 @@
+ 	}
+ }
+ 
++
++/* UI screen capture worker. The CDC command path only queues this thread; the
++ * thread does the slow scanout copy/downscale and paces its base64 burst so the
++ * ordinary console ring and watchdog poller keep running. */
++static volatile uint32_t ud_shot_busy;
++static uint32_t ud_shot_scale;
++
++static uint32_t
++ud_crc32_update(uint32_t crc, const uint8_t *data, uint32_t size)
++{
++	crc = ~crc;
++	for (uint32_t i = 0; i < size; i++) {
++		crc ^= data[i];
++		for (unsigned bit = 0; bit < 8; bit++) {
++			crc = (crc >> 1) ^ ((0u - (crc & 1u)) & 0xedb88320u);
++		}
++	}
++	return ~crc;
++}
++
++static unsigned
++ud_base64_encode(const uint8_t *data, unsigned size, char *out)
++{
++	static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++	unsigned at = 0;
++	for (unsigned i = 0; i < size; i += 3) {
++		const unsigned a = data[i];
++		const unsigned b = i + 1 < size ? data[i + 1] : 0;
++		const unsigned c = i + 2 < size ? data[i + 2] : 0;
++		out[at++] = alphabet[a >> 2];
++		out[at++] = alphabet[((a & 3u) << 4) | (b >> 4)];
++		out[at++] = i + 1 < size ? alphabet[((b & 15u) << 2) | (c >> 6)] : '=';
++		out[at++] = i + 2 < size ? alphabet[c & 63u] : '=';
++	}
++	return at;
++}
++
++static bool
++ud_shot_ring_room(void)
++{
++	for (unsigned tries = 0; tries < 1500; tries++) {
++		const uint64_t pending = pur_ring.total - ud.tx_pos;
++		if (pending < 48u * 1024u) {
++			return true;
++		}
++		picasso_usb_console_drive_poll();
++		ud_sleep_ms(2);
++	}
++	return false;
++}
++
++#define UD_SHOT_B64_BINARY_CHUNK 360u
++#define UD_SHOT_MAX_BYTES (6u * 1024u * 1024u)
++
++static bool
++ud_shot_emit(const uint8_t *data, uint32_t size)
++{
++	char line[24 + (UD_SHOT_B64_BINARY_CHUNK * 4 / 3) + 4];
++	uint32_t offset = 0;
++	unsigned batch = 0;
++	while (offset < size) {
++		if (!ud_shot_ring_room()) {
++			return false;
++		}
++		uint32_t count = size - offset;
++		if (count > UD_SHOT_B64_BINARY_CHUNK) {
++			count = UD_SHOT_B64_BINARY_CHUNK;
++		}
++		int length = snprintf(line, sizeof(line), "PICASSO_SHOT_D %08x ", offset);
++		if (length <= 0 || (unsigned)length >= sizeof(line)) {
++			return false;
++		}
++		length += (int)ud_base64_encode(data + offset, count, line + length);
++		line[length++] = '\n';
++		picasso_usb_log_write(line, (uint32_t)length);
++		offset += count;
++		if (++batch == 4) {
++			batch = 0;
++			/* Four short lines are about two KiB. Let the normal poller drain
++			 * that burst before queuing more, rather than filling the 256 KiB
++			 * mirror ring and depending on overwrite behavior. */
++			if (!ud_shot_ring_room()) {
++				return false;
++			}
++		}
++	}
++	return true;
++}
++
++static void
++ud_shot_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	extern volatile uint64_t picasso_snapshot_virtual;
++	extern volatile uint32_t picasso_snapshot_width, picasso_snapshot_height, picasso_snapshot_stride;
++	extern void native_legacy_direct_snapshot(void) __attribute__((weak_import));
++	const unsigned scale = ud_shot_scale ? ud_shot_scale : 3;
++	vm_offset_t output = 0;
++	uint32_t bytes = 0;
++	bool complete = false;
++	uint32_t crc = 0;
++
++	printf("PICASSO_CDC: shot capture begin scale=%u\n", scale);
++	if (&native_legacy_direct_snapshot) {
++		native_legacy_direct_snapshot();
++	}
++	const uint64_t base = __atomic_load_n(&picasso_snapshot_virtual, __ATOMIC_ACQUIRE);
++	const uint32_t width = picasso_snapshot_width;
++	const uint32_t height = picasso_snapshot_height;
++	const uint32_t stride = picasso_snapshot_stride;
++	if (!base || width < scale || height < scale || stride < (uint64_t)width * 4u) {
++		printf("PICASSO_SHOT_ABORT reason=frame-unavailable base=%llx width=%u height=%u stride=%u\n",
++		    (unsigned long long)base, width, height, stride);
++		goto out;
++	}
++	const uint32_t out_width = width / scale;
++	const uint32_t out_height = height / scale;
++	const uint64_t size64 = (uint64_t)out_width * out_height * 2u;
++	if (!out_width || !out_height || size64 > UD_SHOT_MAX_BYTES) {
++		printf("PICASSO_SHOT_ABORT reason=size width=%u height=%u scale=%u bytes=%llu\n",
++		    out_width, out_height, scale, (unsigned long long)size64);
++		goto out;
++	}
++	bytes = (uint32_t)size64;
++	if (kmem_alloc(kernel_map, &output, bytes, KMA_ZERO | KMA_DATA,
++	    VM_KERN_MEMORY_KALLOC_DATA) != KERN_SUCCESS) {
++		printf("PICASSO_SHOT_ABORT reason=memory bytes=%u\n", bytes);
++		goto out;
++	}
++	for (uint32_t row = 0; row < out_height; row++) {
++		uint32_t source_y = row * scale + (scale - 1) / 2;
++		if (source_y >= height) source_y = height - 1;
++		for (uint32_t column = 0; column < out_width; column++) {
++			uint32_t source_x = column * scale + (scale - 1) / 2;
++			if (source_x >= width) source_x = width - 1;
++			const uint32_t pixel = *(volatile uint32_t *)(uintptr_t)
++			    (base + (uint64_t)source_y * stride + (uint64_t)source_x * 4u);
++			const unsigned red = (pixel >> 16) & 0xffu;
++			const unsigned green = (pixel >> 8) & 0xffu;
++			const unsigned blue = pixel & 0xffu;
++			const uint16_t packed = (uint16_t)(((red & 0xf8u) << 8) |
++			    ((green & 0xfcu) << 3) | (blue >> 3));
++			const uint32_t at = (row * out_width + column) * 2u;
++			((uint8_t *)(uintptr_t)output)[at] = (uint8_t)packed;
++			((uint8_t *)(uintptr_t)output)[at + 1] = (uint8_t)(packed >> 8);
++		}
++	}
++	crc = ud_crc32_update(0, (const uint8_t *)(uintptr_t)output, bytes);
++	printf("PICASSO_SHOT %u %u rgb565le %u %08x\n", out_width, out_height, bytes, crc);
++	if (ud_shot_emit((const uint8_t *)(uintptr_t)output, bytes)) {
++		printf("PICASSO_SHOT_END %u %08x\n", bytes, crc);
++		complete = true;
++	} else {
++		printf("PICASSO_SHOT_ABORT reason=transport bytes=%u crc=%08x\n", bytes, crc);
++	}
++out:
++	if (output) {
++		kmem_free(kernel_map, output, bytes);
++	}
++	os_atomic_store(&ud_shot_busy, 0, release);
++	printf("PICASSO_CDC: shot capture end complete=%u\n", complete ? 1u : 0u);
++}
++
++static bool
++ud_command_prefix(const char *command, const char *verb)
++{
++	while (*verb != '\0') {
++		char a = *command++;
++		char b = *verb++;
++		if (!a) return false;
++		if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
++		if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
++		if (a != b) return false;
++	}
++	return *command == '\0' || *command == ' ' || *command == '\t';
++}
++
++static bool
++ud_parse_numbers(const char *text, unsigned *values, unsigned capacity, unsigned *count)
++{
++	unsigned n = 0;
++	for (;;) {
++		while (*text == ' ' || *text == '\t') text++;
++		if (*text == '\0') break;
++		if (*text < '0' || *text > '9' || n >= capacity) return false;
++		unsigned value = 0;
++		while (*text >= '0' && *text <= '9') {
++			value = value * 10u + (unsigned)(*text++ - '0');
++			if (value > 1000000u) return false;
++		}
++		values[n++] = value;
++		if (*text != '\0' && *text != ' ' && *text != '\t') return false;
++	}
++	*count = n;
++	return true;
++}
++
++static void
++ud_request_shot(unsigned scale)
++{
++	if (!os_atomic_cmpxchg(&ud_shot_busy, 0, 1, acquire)) {
++		printf("PICASSO_UI shot accepted=0 reason=busy\n");
++		return;
++	}
++	ud_shot_scale = scale;
++	thread_t thread;
++	kern_return_t result = kernel_thread_start(ud_shot_thread, NULL, &thread);
++	if (result != KERN_SUCCESS) {
++		os_atomic_store(&ud_shot_busy, 0, release);
++		printf("PICASSO_UI shot accepted=0 reason=thread result=%d\n", result);
++		return;
++	}
++	thread_deallocate(thread);
++	printf("PICASSO_UI shot accepted=1 scale=%u\n", scale);
++}
++
+ static void
+ ud_process_command(void)
+ {
+@@ -2629,7 +2844,7 @@
+ 	ud.commands++;
+ 	printf("PICASSO CDC: command '%s'\n", ud.cmd);
+ 	if (ud_command_is(ud.cmd, "help")) {
+-		printf("PICASSO CDC: commands: help | status | ps | snapshot | save-ls | gpu-table | panic-test | reset-test | hang-test | reboot-fastboot\n");
++		printf("PICASSO CDC: commands: help | status | ps | snapshot | shot [scale] | tap X Y [MS] | swipe X1 Y1 X2 Y2 MS | save-ls | gpu-table | panic-test | reset-test | hang-test | reboot-fastboot\n");
+ 	} else if (ud_command_is(ud.cmd, "snapshot")) {
+ 		ud_snapshot();
+ 	} else if (ud_command_is(ud.cmd, "gpu-table")) {
+@@ -2655,6 +2870,46 @@
+ 		}
+ 		printf("PICASSO CDC: swipe requested horizontal=%u available=%u\n", horizontal,
+ 		    &picasso_hid_request_swipes != NULL ? 1u : 0u);
++	} else if (ud_command_prefix(ud.cmd, "shot")) {
++		unsigned values[1], count = 0, scale = 3;
++		if (!ud_parse_numbers(ud.cmd + 4, values, 1, &count) || count > 1) {
++			printf("PICASSO_UI shot accepted=0 reason=usage\n");
++		} else {
++			if (count == 1) scale = values[0];
++			if (scale < 1 || scale > 8) {
++				printf("PICASSO_UI shot accepted=0 reason=scale scale=%u\n", scale);
++			} else {
++				ud_request_shot(scale);
++			}
++		}
++	} else if (ud_command_prefix(ud.cmd, "tap")) {
++		unsigned values[3], count = 0;
++		extern unsigned picasso_hid_request_tap(unsigned, unsigned, unsigned) __attribute__((weak));
++		if (!ud_parse_numbers(ud.cmd + 3, values, 3, &count) || count < 2 || count > 3) {
++			printf("PICASSO_UI tap accepted=0 reason=usage\n");
++		} else {
++			const unsigned hold = count == 3 ? values[2] : 60;
++			const bool valid = values[0] < 1080 && values[1] < 2400 && hold >= 1 && hold <= 2000;
++			const unsigned accepted = valid && &picasso_hid_request_tap != NULL &&
++			    picasso_hid_request_tap(values[0], values[1], hold);
++			printf("PICASSO_UI tap accepted=%u x=%u y=%u hold_ms=%u available=%u\n",
++			    accepted ? 1u : 0u, values[0], values[1], hold,
++			    &picasso_hid_request_tap != NULL ? 1u : 0u);
++		}
++	} else if (ud_command_prefix(ud.cmd, "swipe")) {
++		unsigned values[5], count = 0;
++		extern unsigned picasso_hid_request_swipe(unsigned, unsigned, unsigned, unsigned, unsigned) __attribute__((weak));
++		if (!ud_parse_numbers(ud.cmd + 5, values, 5, &count) || count != 5) {
++			printf("PICASSO_UI swipe accepted=0 reason=usage\n");
++		} else {
++			const bool valid = values[0] < 1080 && values[2] < 1080 &&
++			    values[1] < 2400 && values[3] < 2400 && values[4] >= 1 && values[4] <= 2000;
++			const unsigned accepted = valid && &picasso_hid_request_swipe != NULL &&
++			    picasso_hid_request_swipe(values[0], values[1], values[2], values[3], values[4]);
++			printf("PICASSO_UI swipe accepted=%u x1=%u y1=%u x2=%u y2=%u ms=%u available=%u\n",
++			    accepted ? 1u : 0u, values[0], values[1], values[2], values[3], values[4],
++			    &picasso_hid_request_swipe != NULL ? 1u : 0u);
++		}
+ 	} else if (ud_command_is(ud.cmd, "status")) {
+ 		printf("PICASSO CDC: configured=%u host_open=%u live=%u panic=%u "
+ 		    "watchdog=%u armed=%u reset=%u events=%llu tx=%llu "

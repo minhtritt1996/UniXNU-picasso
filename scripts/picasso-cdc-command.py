@@ -14,8 +14,19 @@ import termios
 import time
 
 
-COMMANDS = ('help', 'status', 'ps', 'snapshot', 'save-ls', 'panic-test',
+COMMANDS = ('help', 'status', 'ps', 'snapshot', 'shot', 'tap', 'swipe', 'save-ls', 'panic-test',
             'reset-test', 'hang-test', 'reboot-fastboot', 'swipe-x', 'swipe-y')
+
+
+def valid_command(command):
+    if command in COMMANDS:
+        return True
+    import re
+    return bool(
+        re.fullmatch(r'shot( [1-8])?', command) or
+        re.fullmatch(r'tap (\d{1,4}) (\d{1,4})( \d{1,4})?', command) or
+        re.fullmatch(r'swipe (\d{1,4}) (\d{1,4}) (\d{1,4}) (\d{1,4}) (\d{1,4})', command)
+    )
 
 
 def serial_ports():
@@ -128,7 +139,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', help='serial device, e.g. /dev/cu.usbmodem1101')
     parser.add_argument('--command', required=True,
-                        choices=COMMANDS)
+                        help='console command; parameterized tap/swipe/shot arguments are allowed')
     parser.add_argument('--output', type=Path,
                         help='log file (defaults to out/picasso/logs)')
     parser.add_argument('--wait', type=float, default=15,
@@ -148,6 +159,11 @@ def main():
     parser.add_argument('--fastboot-serial',
                         help='serial that must re-enumerate in Fastboot')
     args = parser.parse_args()
+
+    if not valid_command(args.command):
+        parser.error('unsupported command; use help/status/ps/snapshot/shot [scale]/tap X Y [MS]/swipe X1 Y1 X2 Y2 MS/...')
+    if len(args.command) > 78:
+        parser.error('command exceeds the kernel console input limit')
 
     if args.wait < 0:
         parser.error('--wait must be zero or greater')

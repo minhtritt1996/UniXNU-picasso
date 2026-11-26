@@ -68,5 +68,27 @@ int main() {
     p={};p.arm(0,8,0);assert(p.poll(0,0,true,true)==Plan::Contact);p.stop();
     assert(p.poll(200,0,true,true)==Plan::Release);
     assert(p.poll(400,0,false,false)==Plan::Idle && !p.active);++cases;
-    printf("PASS %u HID pacing, completion, timeout, release and attempt-budget cases\n", cases);
+    assert(picasso_ui_touch_x(0)==0 && picasso_ui_touch_y(0)==0);
+    assert(picasso_ui_touch_x(540)==15240 && picasso_ui_touch_y(1200)==10160);
+    assert(picasso_ui_touch_x(1079)<30480 && picasso_ui_touch_y(2399)<20320);
+    assert(picasso_ui_touch_x(5000)==picasso_ui_touch_x(1079));
+    assert(picasso_ui_touch_y(5000)==picasso_ui_touch_y(2399));++cases;
+    p={};p.armCartesian(1000,picasso_ui_touch_x(100),picasso_ui_touch_y(200),
+        picasso_ui_touch_x(900),picasso_ui_touch_y(2000),320);
+    assert(p.limit==1 && p.frames==20 && p.step==16);
+    assert(p.poll(1019,0,true,true)==Plan::Idle);
+    reports=0;now=1020;
+    assert(p.poll(now,reports,true,true)==Plan::Contact);
+    assert(p.x()==picasso_ui_touch_x(100) && p.y()==picasso_ui_touch_y(200));++reports;
+    for(unsigned frame=1;frame<20;++frame) {
+        now+=16;
+        assert(p.poll(now,reports,true,true)==Plan::Contact);++reports;
+    }
+    assert(p.x()==picasso_ui_touch_x(900) && p.y()==picasso_ui_touch_y(2000));
+    now+=16;
+    assert(p.poll(now,reports,true,true)==Plan::Release);
+    assert(p.poll(now+1,++reports,true,true)==Plan::Idle && !p.active);++cases;
+    p={};p.armCartesian(0,1,2,3,4,5000);
+    assert(p.frames==125 && p.step==16);++cases;
+    printf("PASS %u HID pacing, completion, timeout, release, coordinate and UI-gesture cases\n", cases);
 }
