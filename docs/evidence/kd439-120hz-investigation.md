@@ -102,3 +102,20 @@ Validation on hardware (kernel ea3d0781...):
 Integrated into main: Adreno620Cp.cpp, NativeAdrenoPublish.cpp, NativeLegacyDisplay.cpp (frame counter probe). Validated boot.img preserved at release/boot-w19-gpuirq.img.
 
 Residual classes under investigation (W19b): idle-touch phase gaps (33-50ms, fence_us clean — pacing or input latency), transition stalls (one 1105ms), repeated-run stability across fresh boots.
+
+## 2026-11-26 later — W21: residual hitches localized; fastcreate is the dominant remaining blocker
+
+Interrupt stability confirmed across 3 fresh boots: irq/fenceirq track jobs ~1:1, max job 10.9ms, over8 jobs 2-3 per boot. The GPU completion infrastructure is done.
+
+But good equilibrium is NOT guaranteed even with interrupts working — idle-touch gaps of 1.5-1.9 SECONDS persist in bad boots while fence/scanout/vsync are all clean. The remaining bistability lives in the compositor's frame production, not in GPU completion.
+
+Key measurements:
+- Input-contact-to-scanout latency is bimodal: leftward probes 46-60ms, rightward 190-199ms. At those flips fence retirement is 0-1us, latch 2.8-8.4ms, vsync lateness <1ms — so latency is compositor-side production, direction/content dependent.
+- fastcreate selector-6 failures are bursty (3/5/58 per boot) and STRONGLY correlated with stalls: 42 failures inside one second of a long no-flip gap in run3. PICASSO_UCPROF hit 83.2ms cumulative in selector 6 across 518 calls (~160us/call in-kernel) excluding userspace fallback cost.
+- All sampled failing addresses end in 040 — page-UNALIGNED. Hypothesis: iPadOS17 IOSurface validation requires page-aligned backing, iOS16 tolerated unaligned.
+- Zeroing the address eliminates failures but corrupts rendering (compositor writes into its own backing). Correct fix direction: offset-aware expansion (round address down to page, extend span by delta, same physical pages) — or kernel-copy wrapper as fallback.
+- Process warning: a previous zero-patch never reached the booted kernel due to silent nested-patch regeneration. Runtime verification printf is now mandatory before measuring any kernel change.
+
+Harness confound noted: synthetic 280ms swipes complete in ~1.3s (input injection pacing bottleneck in the worker/thread-call design, not submitReport itself at 85-201us). First-contact measurements remain valid.
+
+Mission dispatched (W22): probe validation rules empirically (passing vs failing input words), implement offset-aware expansion, validate with inputflip harness, integrate through correct patch flow.
