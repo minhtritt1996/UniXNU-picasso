@@ -444,7 +444,9 @@ IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSu
      * caches over every mapped BO are cleaned and invalidated. The board shows the last submission's record on a stall. */
     uint32_t cached=~0u,before=~0u,ignored=0,after=~0u;
     /* Write-combined stores this CPU made before the call (the client's command words) complete before anything below. */
+#if defined(__aarch64__)
     __asm__ volatile("dsb sy":::"memory");
+#endif
     /* The first few submissions print the wire buffers as the client sent them and what the memory holds after that barrier, before the
      * ring is written: the board's own probe submissions are the control (their IB is in a board buffer). Bounded. */
     static uint32_t wire_prints;
@@ -524,6 +526,23 @@ IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSu
             native_adreno_wc_distrusted=native_adreno_coherence[0]+1;
         }
     }
+    /* The driver's own buffers (ring, memptrs, SQE, preemption records) are not cleaned at every submission: their writers keep the
+     * GPU's view current (NativeAdrenoMemory::declareSynchronized). The first 8 submissions and every 1024th after them compare the
+     * head of each one as a CPU cache and DRAM hold it (the ring lines the submission before stored are among them); a dirty line (a
+     * writer that stored through a cacheable mapping and did not clean) ends that trust for good, and from this submission on they
+     * are cleaned every time. */
+    if((native_adreno_submit_ibs[0]<=8 || !(native_adreno_submit_ibs[0]&1023)) && !native_adreno_sync_audit[4]) {
+        uint32_t lines=0,dirty=0,stale=0;
+        const IOReturn audited=vm_->auditSynchronized(&lines,&dirty,&stale);
+        if(audited!=kIOReturnUnsupported) {   /* no board hook (host): nothing to compare */
+            native_adreno_sync_audit[0]=native_adreno_sync_audit[0]+1;
+            native_adreno_sync_audit[1]=native_adreno_sync_audit[1]+lines;
+            native_adreno_sync_audit[2]=native_adreno_sync_audit[2]+dirty;
+            native_adreno_sync_audit[3]=native_adreno_sync_audit[3]+stale;
+            if(audited)native_adreno_sync_audit[5]=(uint32_t)audited;
+            if(dirty || audited)native_adreno_sync_audit[4]=native_adreno_sync_audit[0];
+        }
+    }
     /* The coherence sample reads the first IB's word through a fresh uncached mapping before and after the publication: every 64th
      * submission only (two such mappings per submission were CPU time on every frame). */
     native_adreno_submit_stage[9]+=mach_absolute_time()-auditStart;
@@ -559,7 +578,7 @@ IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSu
         const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28]={};
         static int iblog=-1;
         if(iblog<0){unsigned value=0;iblog=PE_parse_boot_argn("sheng-gpu-iblog",&value,sizeof value) && value==1;}
-        if(iblog)(void)vm_->peekWords(buffers[0].iova,head,28);
+        if(iblog)(void)vm_->headWords(buffers[0].handle,buffers[0].iova,head,28);
         native_adreno_ib_log[slot][0]=target->lastSubmitted()+1;native_adreno_ib_log[slot][1]=(uint32_t)buffers[0].iova;
         native_adreno_ib_log[slot][2]=(uint32_t)(buffers[0].iova>>32);native_adreno_ib_log[slot][3]=(uint32_t)buffers[0].bytes;
         for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
