@@ -183,6 +183,8 @@ class PicassoUI:
         self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         configure_serial(self.fd)
         self.pending = b''
+        self.line_count = 0
+        self.collected = []
 
     def close(self):
         if self.fd is not None:
