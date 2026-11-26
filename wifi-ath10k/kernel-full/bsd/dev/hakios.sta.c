@@ -17,14 +17,17 @@
  * another network -- as iOS itself rejoins the networks it knows. If that other network cannot
  * be joined (a wrong passphrase), the standing one is joined again.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <sys/errno.h>
 #include <sys/hakios.input.h>
+#include <sys/hakios.scan_cache.h>
 #include <sys/hakios.sta.h>
 #include <sys/systm.h>
 
@@ -33,6 +36,41 @@ extern void thread_set_thread_name(thread_t thread, const char *name);
 #define HEARD_MOST      128
 #define CHANNELS_MOST   96
 #define REJOIN_MOST     20          /* involuntary losses answered before the standing network is left alone */
+#define SCAN_CACHE_FRESH_NS (10ull * NSEC_PER_SEC)  /* as long as wifid's own repeated scans are throttled for */
+#define SCAN_CACHE_EVENT_MS 10                      /* long enough for the scan ioctl to return first */
+
+static uint64_t
+sta_nanoseconds(void)
+{
+	uint64_t nanoseconds = 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
+	return nanoseconds;
+}
+
+static void scan_done_cached(thread_call_param_t, thread_call_param_t);
+static thread_call_t scan_done_call;
+
+static void
+scan_done_cached(__unused thread_call_param_t parameter0, __unused thread_call_param_t parameter1)
+{
+	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+}
+
+/* A scan answered from the cache is still asynchronous: iOS may connect the event to the
+ * request only after the ioctl has returned, so the event is posted a few milliseconds later. */
+static void
+scan_done_soon(void)
+{
+	uint64_t deadline;
+
+	if (scan_done_call == NULL) {
+		hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+		return;
+	}
+	clock_interval_to_deadline(SCAN_CACHE_EVENT_MS, NSEC_PER_MSEC, &deadline);
+	thread_call_enter_delayed(scan_done_call, deadline);
+}
 
 static LCK_GRP_DECLARE(sta_lock_group, "hakios-sta");
 static LCK_MTX_DECLARE(sta_lock, &sta_lock_group);
@@ -51,20 +89,20 @@ static struct hakios_sta_join standing;        /* the network joined whenever th
 static struct hakios_sta_join fallback;        /* ... as it was before a join that has not come through yet */
 static unsigned rejoin_tries;                  /* losses answered by joining the standing network again, since the last word from outside */
 
-static struct hakios_sta_bss *heard;           /* by the last scan that came to an end */
+static struct hakios_scan_cache_entry *heard;  /* by the scans that came to an end, merged by channel */
 static unsigned heard_count;
+static struct hakios_scan_clock scanned;       /* when each channel's part of that cache was heard */
 static struct hakios_sta_channel channels[CHANNELS_MOST];
 static unsigned channel_count;
 
 static void
-heard_one(const struct hakios_sta_bss *bss, __unused void *context)
+heard_one(const struct hakios_sta_bss *bss, void *context)
 {
-	/* (only the thread writes the list, and it reads the count without the lock) */
-	if (heard_count < HEARD_MOST) {
-		lck_mtx_lock(&sta_lock);
-		heard[heard_count++] = *bss;
-		lck_mtx_unlock(&sta_lock);
-	}
+	uint64_t completed = *(uint64_t *)context;
+
+	lck_mtx_lock(&sta_lock);
+	heard_count = hakios_scan_cache_merge_one(heard, heard_count, HEARD_MOST, bss, completed);
+	lck_mtx_unlock(&sta_lock);
 }
 
 static void
@@ -143,12 +181,31 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			bzero(&fallback, sizeof(fallback));
 			lck_mtx_unlock(&sta_lock);
 		} else if (do_scan) {
-			error = ops->scan(&scan);
+			uint64_t now = sta_nanoseconds(), completed;
+			bool cached;
+
+			/* The scan may have been queued behind another one whose results already answer it
+			 * (wifid asks overlapping 2.4 GHz, 5 GHz, all-channel and auto-join scans in a row). */
 			lck_mtx_lock(&sta_lock);
-			heard_count = 0;
+			cached = hakios_scan_cache_satisfies(&scanned, &scan, channels, channel_count, heard, heard_count, now,
+			    SCAN_CACHE_FRESH_NS);
 			lck_mtx_unlock(&sta_lock);
-			ops->heard(heard_one, NULL);
-			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
+			if (cached) {
+				hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
+			} else {
+				error = ops->scan(&scan);
+				if (error == 0) {
+					completed = sta_nanoseconds();
+					lck_mtx_lock(&sta_lock);
+					heard_count = hakios_scan_cache_evict(heard, heard_count, &scan);
+					lck_mtx_unlock(&sta_lock);
+					ops->heard(heard_one, &completed);
+					lck_mtx_lock(&sta_lock);
+					hakios_scan_clock_note(&scanned, &scan, channels, channel_count, completed);
+					lck_mtx_unlock(&sta_lock);
+				}
+				hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
+			}
 		}
 
 		lck_mtx_lock(&sta_lock);
@@ -173,7 +230,11 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
 		heard_count = channel_count = 0;
+		bzero(&scanned, sizeof(scanned));
 		lck_mtx_unlock(&sta_lock);
+		if (scan_done_call != NULL) {
+			thread_call_cancel(scan_done_call);
+		}
 		return;
 	}
 	if (heard == NULL) {
@@ -182,6 +243,9 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	if (heard == NULL) {
 		hakios_wifi_tell("wifi: no memory for what a scan hears: nobody can ask the radio for a network\n");
 		return;
+	}
+	if (scan_done_call == NULL) {
+		scan_done_call = thread_call_allocate(scan_done_cached, NULL);
 	}
 	if (!sta_thread_made) {
 		if (kernel_thread_start(sta_runs, NULL, &thread) != KERN_SUCCESS) {
@@ -279,15 +343,26 @@ hakios_sta_ask_power(bool on)
 int
 hakios_sta_ask_scan(const struct hakios_sta_scan *what)
 {
+	uint64_t now = sta_nanoseconds();
+	bool cached = false;
+
 	lck_mtx_lock(&sta_lock);
 	if (sta_ops == NULL || !sta_on) {
 		lck_mtx_unlock(&sta_lock);
 		return sta_ops == NULL ? ENXIO : ENETDOWN;
 	}
-	asked_scan_what = *what;
-	asked_scan = true;
+	cached = hakios_scan_cache_satisfies(&scanned, what, channels, channel_count, heard, heard_count, now,
+	    SCAN_CACHE_FRESH_NS);
+	if (!cached) {
+		asked_scan_what = *what;
+		asked_scan = true;
+	}
 	lck_mtx_unlock(&sta_lock);
-	thread_wakeup((event_t)&sta_ops);
+	if (cached) {
+		scan_done_soon();
+	} else {
+		thread_wakeup((event_t)&sta_ops);
+	}
 	return 0;
 }
 
@@ -346,11 +421,13 @@ hakios_sta_ask_leave(void)
 bool
 hakios_sta_heard(unsigned index, struct hakios_sta_bss *bss)
 {
+	uint64_t now = sta_nanoseconds();
 	bool there;
 
 	lck_mtx_lock(&sta_lock);
 	if ((there = index < heard_count)) {
-		*bss = heard[index];
+		*bss = heard[index].bss;
+		bss->age_ms = hakios_scan_cache_age_ms(&heard[index], now);
 	}
 	lck_mtx_unlock(&sta_lock);
 	return there;
