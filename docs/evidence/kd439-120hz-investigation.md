@@ -160,3 +160,13 @@ Decisive experiments:
 - CONCLUSION: residual first-frame latency is cold-start content/scene preparation inside SpringBoard (decode/rasterize for incoming page), not a frame-pipeline defect. It diminishes with warm usage which dominates real-world experience. Direction asymmetry = content-dependent cost. Fix direction would be userspace pre-caching, not pipeline surgery — diminishing returns for a port.
 
 FINAL STATE OF THE 120Hz GOAL: scanout 120Hz hardware-proven; frame pipeline sustained at true 120Hz cadence; GPU interrupt and fastcreate fixes validated across multiple boots; residual latency is content-preparation cost intrinsic to the OS, improving with use. Release image release/boot-w22-final.img.
+
+## 2026-11-27 — CONSOLIDATION — 120Hz investigation closed, branch unified
+
+Final state: all validated work consolidated into kd439-bringup-ab. Release image release/boot-w22-final.img (sha256 3eedb645...) booted and verified to home screen. Device rests running it.
+
+Fixes in mainline: (1) GPU completion interrupt wiring — Adreno620Cp.cpp + NativeAdrenoPublish.cpp; (2) IOSurface fastcreate 4-byte prelink repair — scripts/prelink-picasso.py; (3) INTF frame counter probe; (4) input pacing + INPUTFLIP instrumentation (W24/W25).
+
+Residual accepted: cold-start content preparation latency (SpringBoard decode/rasterize), collapses ~70% by 3rd repetition — intrinsic OS cost, not a pipeline defect.
+
+Next workstream: audio + Bluetooth bringup.
