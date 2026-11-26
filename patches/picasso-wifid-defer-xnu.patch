@@ -1,0 +1,108 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -174,6 +174,9 @@
+ #include <kern/assert.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>
++#include <kern/clock.h>
++#include <mach/mach_time.h>
+ #include <kern/coalition.h>
+ #include <kern/policy_internal.h>
+ #include <kern/kalloc.h>
+@@ -3592,6 +3595,71 @@
+  *		Handle posix_spawnattr_t
+  *		Handle posix_spawn_file_actions_t
+  */
++
++/* W10: when wifid runs inside the boot window its per-process
++ * iokit_quiet dispatch_once (SystemConfiguration
++ * __wait_for_IOKit_to_quiesce) blocks wifid's XPC-serving queue until
++ * configd posts "IOKit quiesced". configd cannot post that while it sits in
++ * a synchronous CoreWiFi->wifid XPC, so the two daemons circular-wait until
++ * the ~300 s notify timeout and SpringBoard/backboardd stall behind configd.
++ * Deferring wifid's first userland entry (the posix_spawn/execve
++ * return-wait release) until after the quiesce window keeps configd's early
++ * CoreWiFi call from finding a blocked wifid. The child thread stays asleep
++ * in task_wait_to_return(), an ordinary kernel wait, until
++ * picasso_wifid_release_func clears the flag. picasso_wifid_at_ms is the
++ * uptime (ms) at which wifid may start; <=0 disables the deferral. */
++static int picasso_wifid_at_ms = -1;
++static thread_call_t picasso_wifid_release_call;
++
++static void
++picasso_wifid_release_func(thread_call_param_t unused, thread_call_param_t task_param)
++{
++	task_t task = (task_t)task_param;
++	(void)unused;
++	task_clear_return_wait(task, TCRW_CLEAR_FINAL_WAIT);
++	task_deallocate(task);
++}
++
++static boolean_t
++picasso_wifid_defer_return_wait(proc_t p, task_t task, uint32_t flags)
++{
++	uint64_t now_ns, target_ns, deadline;
++	int at_ms;
++
++	if (p == NULL || task == TASK_NULL ||
++	    !(flags & TCRW_CLEAR_FINAL_WAIT) ||
++	    (flags & TCRW_CLEAR_EXEC_COMPLETE) ||
++	    strcmp(p->p_name, "wifid") != 0) {
++		return FALSE;
++	}
++	if (picasso_wifid_at_ms < 0) {
++		int v = 160000;
++		PE_parse_boot_argn("picasso_wifid_at_ms", &v, sizeof(v));
++		picasso_wifid_at_ms = v;
++	}
++	at_ms = picasso_wifid_at_ms;
++	if (at_ms <= 0) {
++		return FALSE;
++	}
++	if (picasso_wifid_release_call == NULL) {
++		picasso_wifid_release_call = thread_call_allocate(
++		    picasso_wifid_release_func, NULL);
++		if (picasso_wifid_release_call == NULL) {
++			return FALSE;
++		}
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
++	target_ns = (uint64_t)at_ms * 1000000ULL;
++	if (target_ns <= now_ns) {
++		return FALSE;
++	}
++	task_reference(task);
++	nanoseconds_to_deadline(target_ns - now_ns, &deadline);
++	thread_call_enter1_delayed(picasso_wifid_release_call,
++	    (thread_call_param_t)task, deadline);
++	return TRUE;
++}
++
+ int
+ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ {
+@@ -4926,7 +4994,10 @@
+ 			clearwait_flags |= TCRW_CLEAR_EXEC_COMPLETE;
+ 		}
+ 		/* wake up the new thread */
+-		task_clear_return_wait(get_threadtask(imgp->ip_new_thread), clearwait_flags);
++		task_t wake_task = get_threadtask(imgp->ip_new_thread);
++		if (!picasso_wifid_defer_return_wait(p, wake_task, clearwait_flags)) {
++			task_clear_return_wait(wake_task, clearwait_flags);
++		}
+ 		thread_deallocate(imgp->ip_new_thread);
+ 		imgp->ip_new_thread = NULL;
+ 	}
+@@ -5505,7 +5576,10 @@
+ 				clearwait_flags |= TCRW_CLEAR_EXEC_COMPLETE;
+ 			}
+ 			/* wake up the new exec thread */
+-			task_clear_return_wait(get_threadtask(imgp->ip_new_thread), clearwait_flags);
++			task_t wake_task = get_threadtask(imgp->ip_new_thread);
++			if (!picasso_wifid_defer_return_wait(p, wake_task, clearwait_flags)) {
++				task_clear_return_wait(wake_task, clearwait_flags);
++			}
+ 			thread_deallocate(imgp->ip_new_thread);
+ 			imgp->ip_new_thread = NULL;
+ 		}
