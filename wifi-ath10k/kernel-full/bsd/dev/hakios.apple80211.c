@@ -64,7 +64,8 @@ type_name(int32_t type)
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
 		{ 70, "WOW_ENABLED" }, { 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" },
 		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" },
-		{ 103, "CURRENT_NETWORK" }, { 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		{ 103, "CURRENT_NETWORK" }, { 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 115, "POWER_DEBUG_INFO" },
+		{ 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -85,6 +86,20 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
+static unsigned room_least = ~0u, elements_cut; /* the least room for elements a scan's result was given, and how often it was short */
+
+/* Apple's enums the answers use (apple80211_var.h / apple80211_ioctl.h): the PHY modes as a
+ * vector, the protection mode, the noise unit. */
+enum { APPLE80211_MODE_AUTO = 0x1, APPLE80211_MODE_11A = 0x2, APPLE80211_MODE_11B = 0x4,
+       APPLE80211_MODE_11G = 0x8, APPLE80211_MODE_11N = 0x10, APPLE80211_MODE_11AC = 0x80 };
+enum { APPLE80211_PROTMODE_AUTO = 1 };
+enum { APPLE80211_UNIT_DBM = 0 };
+
+/* The regulatory domain wifid asks for (COUNTRY_CODE, 51: three bytes, the letters and a zero) and sets from its own idea of where the phone is: without an answer
+ * it logs "cannot get countryCode" and the auto-join pass never gets going. Kept, not applied
+ * to the radio: the station uses the channels the firmware allows. United States until iOS
+ * says otherwise. */
+static char country_code[4] = "US";
 
 /* ---- what the caller is given back ------------------------------------------------------------------- */
 
@@ -121,8 +136,10 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	result->ssid_length = bss->ssid_length;
 	memcpy(result->ssid, bss->ssid, bss->ssid_length);
 	result->age_ms = bss->age_ms;
-	result->elements_length = (uint16_t)(bss->elements_length <= room ? bss->elements_length : 0);
-	memcpy(result->elements, bss->elements, result->elements_length);
+	/* as many whole elements as there is room for: never none of them, or the framework sees no RSN and builds no join */
+	room_least = room < room_least ? room : room_least;
+	result->elements_length = (uint16_t)apple80211_elements_fit(bss->elements, bss->elements_length, result->elements, room);
+	elements_cut += result->elements_length < bss->elements_length && bss->elements_length > room;
 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
 	for (unsigned at = 0; at + 2 <= bss->elements_length && at + 2 + bss->elements[at + 1] <= bss->elements_length;
 	    at += 2 + bss->elements[at + 1]) {
@@ -159,23 +176,27 @@ get(struct apple80211req *request)
 		/*
 		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 13 bytes are the
 		 * bits alone, from the first (the framework hands in a buffer that begins after the old
-		 * header's version word). AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
-		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
-		 * for a WPA2 network ("Unable to join").
+		 * header's version word). TKIP and its Michael check, AES, AES-CCM, power management, short
+		 * slot and preamble, WPA2, WME, short guard interval at 20 MHz, protected management frames
+		 * (52) and SAE (75) -- the bits as iOS 26's IO80211 and wifid read them, which Apple's own
+		 * driver sets too. Read wrong, the framework sees no WPA2 and builds no join for a WPA2
+		 * network ("Unable to join"); without TKIP it builds none for a "mixed" network and
+		 * _performAssociation fails -3903 before the ASSOCIATE is ever sent; without SAE it builds
+		 * none for a WPA3 one. FT (33) is deliberately unset: the station does not do it.
 		 */
 		uint8_t bits[13] = { 0 };
-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 12, 14, 17, 19, 52, 75 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 		}
-		if (hakios_is_raphael()) {
-			/* iOS 16.5 IO80211: byte 9 bit 3 selects SAE and passes CIPHER_PWD instead of a WPA2 PMK. */
-			bits[6] |= 1;                 /* protected management frames */
-			bits[9] |= 8;                 /* WPA3 Personal; no FT or enterprise */
-		}
 		return give(request, bits, sizeof(bits));
 	}
+	case 51:                                /* the regulatory domain, three bytes and a zero: kept for the get, not applied to the radio */
+		return give(request, country_code, sizeof(country_code));
+	case 5:                                 /* power save: none (the mode in req_val) */
+		request->req_val = 0;               /* APPLE80211_POWERSAVE_MODE_DISABLED */
+		return 0;
 	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
 		struct {                        /* is being brought up, and iOS asks this once, early */
 			uint32_t version, radios, state[4];
@@ -316,6 +337,37 @@ get(struct apple80211req *request)
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
+	case 14: {                              /* the PHY modes the card does, and the one in use */
+		struct apple80211_phymode_data answer = { .version = 1,
+		    .phy_mode = APPLE80211_MODE_AUTO | APPLE80211_MODE_11A | APPLE80211_MODE_11B | APPLE80211_MODE_11G |
+		        APPLE80211_MODE_11N | APPLE80211_MODE_11AC,
+		    .active_phy_mode = state->phase != HAKIOS_STA_JOINED ? 0 : state->bss.frequency < 4000 ?
+		        APPLE80211_MODE_11N : APPLE80211_MODE_11AC };
+
+		error = give(request, &answer, sizeof(answer));
+		break;
+	}
+	case 6: {                               /* the protection in use: CTS-to-self/RTS-CTS, auto */
+		struct apple80211_protmode_data answer = { .version = 1, .protmode = APPLE80211_PROTMODE_AUTO };
+
+		error = give(request, &answer, sizeof(answer));
+		break;
+	}
+	case 17: {                              /* the noise floor, as RSSI's is: dBm, one radio */
+		struct apple80211_noise_data answer = { .version = 1, .num_radios = 1, .noise_unit = APPLE80211_UNIT_DBM,
+		    .noise = { -95, -95, -95, -95 }, .aggregate_noise = -95,
+		    .noise_ext = { -95, -95, -95, -95 }, .aggregate_noise_ext = -95 };
+
+		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
+	case 8:                                 /* the rate: not followed; 0 */
+		if (state->phase != HAKIOS_STA_JOINED) {
+			error = ENXIO;
+		} else {
+			request->req_val = 0;
+		}
+		break;
 	case 70:                                /* WOW_ENABLED: no suspend path */
 	case 96: {                              /* VIRTUAL_IF_ROLE / WOW_ENABLED */
 		/* pong-wifi/PongWifiNet.cpp:288 answer_value(): a get with no
@@ -492,6 +544,35 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 383: {                             /* (4104 bytes: wifid's auto-join scan, which asks for several names at once: the framework logs "AUTO-JOIN: Scan FAILED" when it is refused) a scan of every channel; its content is not read */
+		struct hakios_sta_scan everything;
+
+		bzero(&everything, sizeof(everything));
+		if (!hakios_sta_present()) {
+			return EBUSY;
+		}
+		snprintf(said, said_size, " (a scan for several names: a scan of every channel)");
+		lck_mtx_lock(&apple80211_lock);
+		result_next = 0;
+		lck_mtx_unlock(&apple80211_lock);
+		return hakios_sta_ask_scan(&everything);
+	}
+	case 365:                               /* not known; taken, so the asker does not retry a refusal for ever */
+	case 419:
+		return 0;
+	case 51: {                              /* the country code: kept for the gets, not applied to the radio */
+		char asked[4] = "";
+		int error;
+
+		if (request->req_len < 2 || request->req_len > sizeof(asked) || (error = copyin(request->req_data, asked,
+		    request->req_len)) != 0) {
+			return request->req_len < 2 || request->req_len > sizeof(asked) ? EINVAL : error;
+		}
+		asked[3] = 0;
+		memcpy(country_code, asked, sizeof(country_code));
+		snprintf(said, said_size, " (country %.2s)", country_code);
+		return 0;
+	}
 	default:
 		return EOPNOTSUPP;
 	}
@@ -603,6 +684,8 @@ hakios_apple80211_summary(void)
 		return;
 	}
 	said = true;
+	printf("apple80211: in this run: a scan's result was given room for %u bytes of elements at the least; %u were cut short\n",
+	    room_least, elements_cut);
 	for (unsigned i = 0; i < kind_count; i++) {
 		printf("apple80211: in this run: %s %d (%s) %u times, answered %u times%s", kinds[i].set ? "set" : "get", kinds[i].type,
 		    type_name(kinds[i].type), kinds[i].times, kinds[i].answered, kinds[i].last_error == 0 ? "\n" : "");

@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "hakios.sta.h"
 
@@ -94,7 +95,7 @@ struct apple80211_scan_result {
 	uint8_t elements[1024];
 };
 
-/* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
+/* ASSOCIATE (20): 592 bytes; of what follows the key the private address is used (0x1fc) */
 struct apple80211_assoc {
 	uint32_t version;
 	uint16_t mode, auth_lower, auth_upper, unused_0;
@@ -104,7 +105,9 @@ struct apple80211_assoc {
 	uint32_t key_version, key_length, key_cipher;   /* cipher 10: a passphrase as typed; 6: the key (from 64 hex digits) */
 	uint16_t key_flags, key_index;
 	uint8_t key[64];
-	uint8_t rest[0x250 - 0x88];
+	uint8_t rest[0x1fc - 0x88];             /* the RSN element wifid built (0xcc), the colocated networks' scope, flags */
+	uint8_t private_address[6];             /* iOS's private Wi-Fi address for the network, or zeros */
+	uint8_t rest2[0x250 - 0x202];
 };
 
 #define CIPHER_PMK              6
@@ -116,6 +119,23 @@ struct apple80211_assoc {
  * network "Below minimum RSSI threshold". */
 struct apple80211_rssi_bounds {
 	uint32_t version, min, max, threshold;
+};
+
+/* PHY_MODE (14): the PHY modes the card does, as a vector, and the one in use */
+struct apple80211_phymode_data {
+	uint32_t version, phy_mode, active_phy_mode;
+};
+
+/* PROTMODE (6): the protection in use (CTS-to-self, RTS-CTS), not the network's cipher */
+struct apple80211_protmode_data {
+	uint32_t version, protmode, threshold;  /* threshold: bytes */
+};
+
+/* NOISE (17): the noise floor, the same shape as RSSI's */
+struct apple80211_noise_data {
+	uint32_t version, num_radios, noise_unit;
+	int32_t noise[4], aggregate_noise;
+	int32_t noise_ext[4], aggregate_noise_ext;
 };
 
 /* the link event's data (at least 32 bytes, or the framework drops the event) */
@@ -132,8 +152,11 @@ struct apple80211_link_changed {
 _Static_assert(sizeof(struct apple80211_rssi_bounds) == 16, "the RSSI bounds as iOS 16.5 has them");
 _Static_assert(sizeof(struct apple80211req) == 40 && offsetof(struct apple80211req, req_data) == 0x20,
     "the request envelope as iOS 16.5 has it");
-_Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
+_Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48 &&
+    offsetof(struct apple80211_assoc, private_address) == 0x1fc,
     "the association request as iOS 16.5 has it");
+_Static_assert(sizeof(struct apple80211_phymode_data) == 12 && sizeof(struct apple80211_protmode_data) == 12 &&
+    sizeof(struct apple80211_noise_data) == 52, "the PHY mode, protection and noise answers as iOS 16.5 has them");
 _Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
     "the link event as iOS 16.5 reads it");
 _Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as iOS 16.5 has it");
@@ -172,6 +195,22 @@ apple80211_channel_fill(struct apple80211_channel *channel, unsigned frequency, 
 	channel->channel = apple80211_channel_number(frequency);
 	channel->flags = CHANNEL_20MHZ | (frequency < 4000 ? CHANNEL_2GHZ : CHANNEL_5GHZ) | (flags & HAKIOS_STA_CHANNEL_PASSIVE ?
 	    0 : CHANNEL_ACTIVE) | (flags & HAKIOS_STA_CHANNEL_RADAR ? CHANNEL_DFS : 0);
+}
+
+/* As many of a network's information elements, whole, as there is room for: the length written.
+ * Never none of them when some fit -- the framework reads the network's protection out of them
+ * and builds no join without the RSN element. */
+static inline unsigned
+apple80211_elements_fit(const uint8_t *in, unsigned length, uint8_t *out, unsigned room)
+{
+	unsigned written = 0;
+
+	for (unsigned at = 0; at + 2 <= length && at + 2 + in[at + 1] <= length && written + 2 + in[at + 1] <= room;
+	    at += 2 + in[at + 1]) {
+		memcpy(out + written, in + at, 2 + in[at + 1]);
+		written += 2 + in[at + 1];
+	}
+	return written;
 }
 
 #endif /* _SYS_HAKIOS_APPLE80211_H_ */

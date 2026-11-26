@@ -82,6 +82,77 @@ Then, when Settings triggers a scan: `sets 10 (SCAN_REQ)` with a 5456-byte
   and offsets plus the channel arithmetic and the rates-element walk
   `give_network()` does.
 
+## Joining another network from Settings (W8)
+
+The r20 log (`/tmp/kd439-wifi-logs/r20-settings-join-hang.log`) shows the tap never
+reaches the station: **no ASSOCIATE (20), no DISASSOCIATE (22), and no
+SSID-targeted SCAN_REQ** in the whole boot — the only join that ever ran was the
+boot-arg one. What wifid does instead is spam `sets 383` (4104 bytes, request
+type unnamed in Apple's public headers) — refused `EOPNOTSUPP` 475 times — while
+Settings' Preferences process burns CPU and the UI hangs.
+
+Request 383 is wifid/corewifi's **auto-join scan**: it asks for several network
+names at once (the candidate list), and the framework logs `AUTO-JOIN: Scan
+FAILED` when it is refused. HakiOS's `hk_apple80211.c` (iOS 16.5 userland, same
+request numbering) answers it as a scan of every channel without reading the
+payload, and accepts sets 365/419 (also unidentified, 136-byte class requests)
+as taken. Ported here.
+
+Two other refusals feed the same stall: `gets 51 (COUNTRY_CODE)` — without an
+answer wifid logs "cannot get countryCode" and the auto-join pass never gets
+going — and `gets 12 (CARD_CAPABILITIES)` bits that lacked TKIP (1), TKIPMIC
+(12), PMF (52) and SAE (75). iOS's `_performAssociation` fails `-3903` *before*
+issuing ASSOCIATE when the card does not advertise TKIP and the network offers
+it ("mixed"/TKIP-group APs), and builds no join at all for WPA3 networks without
+the SAE bit. The bit set is now the one verified against iOS 26's IO80211 and
+wifid (and Apple's own `AppleBCMWLANCore::getCARD_CAPABILITIES`):
+`{1,2,3,6,9,10,12,14,17,19,52,75}`, FT (33) deliberately unset. The earlier
+raphael-only patch bits (byte 6 bit 0 = bit 48, byte 9 bit 3 = bit 75) are
+subsumed: SAE stays at 75, PMF moves to the verified bit 52.
+
+Also ported from HakiOS: `set 51` stores the country (get answers it, default
+"US", never applied to the radio's channel list), and `give_network()` now packs
+as many *whole* information elements as fit (`apple80211_elements_fit`) instead
+of sending zero elements when they did not all fit — a truncated element list
+with no RSN element is exactly what makes the framework build no join.
+
+New answered gets, layouts from Apple's own `apple80211_ioctl.h` /
+`apple80211_var.h` (the same structs IO80211.framework fills on the other side):
+
+| type | name | answer |
+|---|---|---|
+| 5 | POWERSAVE | `req_val` = 0 (disabled; the station does no 802.11 power save) |
+| 6 | PROTMODE | `{version, AUTO, 0}` — CTS/RTS-CTS protection, not the cipher |
+| 8 | RATE | `req_val` = 0 (rate not followed), only while joined |
+| 14 | PHY_MODE | `{version, supported vector (AUTO|11A|11B|11G|11N|11AC), active}` — 11N on 2.4 GHz, 11AC on 5 GHz while joined |
+| 17 | NOISE | `{version, 1 radio, dBm, -95 dBm everywhere}` while joined, ENXIO otherwise (same shape as RSSI) |
+| 51 | COUNTRY_CODE | 3 bytes + NUL from `country_code` |
+
+Still refused: 115 `POWER_DEBUG_INFO` (1288-byte debug dump), 387 (configd,
+37 bytes, unidentified private type), INT_MIT (18), MCS (57), SCAN_REQ_MULTIPLE
+(86), SCANCACHE_CLEAR (90) — none observed to gate a join; HakiOS refuses them
+and joins from Settings.
+
+### What to look for on the next hardware boot
+
+```
+apple80211: wifid sets 383 (?), value 0, 4104 bytes (a scan for several names: a scan of every channel): answered
+apple80211: wifid gets 51 (COUNTRY_CODE) ... answered
+apple80211: the station says: a scan is over, 0          (per 383-driven scan)
+apple80211: wifid sets 20 (ASSOCIATE) ... (a join: ...)
+apple80211: the station says: a join is over, 0
+apple80211: in this run: set 383 (?) N times, answered N times
+```
+
+If ASSOCIATE never appears after answered 383 scans, the remaining suspects are
+the "failed to become routable interface" wait (configd's `IOEthernetInterface`
+user-client open is MACF-denied — see `configd_open where=denied` — which is a
+kernel-policy issue, not this shim) or a private Wi-Fi address request at assoc
+offset 0x1fc that the station layer does not yet honour (privacy, not a hang).
+HakiOS also never got *native auto-join* to send ASSOCIATE (K44); if picasso's
+tap routes through the same path, the fallback is a wifid-join request like
+Settings issues directly.
+
 ## Deliberately not changed
 
 - **wifid launchd state**: already enabled — `runtime_enabled_jobs` in
@@ -95,10 +166,14 @@ Then, when Settings triggers a scan: `sets 10 (SCAN_REQ)` with a 5456-byte
 - **`netsvc=1`**: writes an Ethernet/DHCP service plist for configd. Addressing
   is already done by the kernel-side `hakios.dhcp.c` client; not needed for
   listing networks.
+- **Private Wi-Fi address (assoc offset 0x1fc)**: now named in the layout but
+  unused — `hakios_sta_join` has no per-network address and `lx_80211` keys
+  `vif->addr` at interface creation. Ignoring it joins with the radio's real
+  address (a privacy gap, not a join failure).
 - **Request 387** (seen `gets 387 (?) ... REFUSED` from configd): unidentified
   iOS-private type; still refused — answering zeros would fake a value.
-- **SCAN_REQ_MULTIPLE (86), SCANCACHE_CLEAR (90), COUNTRY_CODE (51)**: still
-  EOPNOTSUPP; none observed from wifid on this stack.
+- **SCAN_REQ_MULTIPLE (86), SCANCACHE_CLEAR (90)**: still EOPNOTSUPP; none
+  observed from wifid on this stack.
 - Boot-arg budget: no new arguments. Everything above is default-on and does
   not touch the join path (`wifissid=`/`wpass=` standing join unchanged).
 

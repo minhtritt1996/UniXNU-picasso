@@ -47,10 +47,14 @@ main(void)
 	assert(offsetof(struct apple80211_assoc, ssid_length) == 0xc);
 	assert(offsetof(struct apple80211_assoc, key_version) == 0x38);
 	assert(offsetof(struct apple80211_assoc, key) == 0x48);
+	assert(offsetof(struct apple80211_assoc, private_address) == 0x1fc);
 	assert(sizeof(struct apple80211_link_changed) == 32);
 	assert(offsetof(struct apple80211_link_changed, reason) == 0x14);
 	assert(sizeof(struct apple80211_rssi_bounds) == 16);
-	cases += 30;
+	assert(sizeof(struct apple80211_phymode_data) == 12);
+	assert(sizeof(struct apple80211_protmode_data) == 12);
+	assert(sizeof(struct apple80211_noise_data) == 52);
+	cases += 34;
 
 	/* the scan-request floor set_scan() accepts: every field it reads ends at `names` */
 	assert(offsetof(struct apple80211_scan_request, name_count) + sizeof(uint32_t) <=
@@ -118,6 +122,25 @@ main(void)
 		assert(rates[4] == 6 && rates[5] == 12);
 	}
 	cases += 1;
+
+	/* give_network()'s element packing: as many whole elements as fit, never a partial one and
+	 * never none of them when some fit -- the framework builds no join without the RSN element */
+	{
+		uint8_t elements[] = { 0, 1, 0xaa, 48, 2, 1, 0 };
+		uint8_t out[8];
+
+		/* room for the first element and part of the second: only the first is written */
+		assert(apple80211_elements_fit(elements, sizeof(elements), out, 4) == 3);
+		assert(memcmp(out, elements, 3) == 0);
+		/* room for neither whole: nothing is written */
+		assert(apple80211_elements_fit(elements, sizeof(elements), out, 2) == 0);
+		/* room for both: both are written */
+		assert(apple80211_elements_fit(elements, sizeof(elements), out, sizeof(out)) == sizeof(elements));
+		assert(memcmp(out, elements, sizeof(elements)) == 0);
+		/* a truncated element at the end of the input is not copied */
+		assert(apple80211_elements_fit(elements, 4, out, sizeof(out)) == 3);
+	}
+	cases += 4;
 
 	printf("PASS apple80211 layout: %u cases\n", cases);
 	return 0;
