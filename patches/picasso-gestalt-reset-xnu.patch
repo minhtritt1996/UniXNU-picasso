@@ -1,0 +1,14 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10352,7 +10352,9 @@
+ 		extern void vm_swap_retry_create(void);
+ 		vm_swap_retry_create();
+ 		extern volatile uint32_t native_data_persist_state;
+-		if(native_data_persist_state!=2)picasso_clear_mobilegestalt_cache();
++		uint32_t gestalt_reset=0;
++		PE_parse_boot_argn("picasso-mg-reset",&gestalt_reset,sizeof(gestalt_reset));
++		if(native_data_persist_state!=2 || gestalt_reset==1)picasso_clear_mobilegestalt_cache();
+ 	}
+ #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+ 	extern int sheng_boot_watchdog_policy(void *, uint64_t);
