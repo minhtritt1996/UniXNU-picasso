@@ -1,0 +1,130 @@
+--- a/bsd/dev/picasso_usb.c
++++ b/bsd/dev/picasso_usb.c
+@@ -34,6 +34,7 @@
+ extern void console_write_unbuffered(char);
+ /* Optional when this console patch is used without the ArmCpu archive. */
+ extern volatile uint64_t armcpu_timer_interrupts __attribute__((weak_import));
++extern uint32_t picasso_wifi_down_stage __attribute__((weak_import));
+ 
+ /* ------------------------------------------------------------------ */
+ /* Console mirror ring: any context, best effort, never waits.        */
+@@ -2759,26 +2760,48 @@
+ 	}
+ }
+ 
+-/* Build 481 reached WMI READY and then panicked, but only the marker reached
+- * the host: one 21-byte line, no panic text at all.  Build 480's panic
+- * produced 121 KB, so the sink works - this panic stops the CPU before the
+- * normal printf path can run.  Emit the one line that matters synchronously
+- * from panic_trap_to_debugger(), before any debugger/trap machinery.  No
+- * vsnprintf, no allocation, no locks: a hand-rolled hex printer only.
+- * panic_caller can be symbolised against kernel.macho afterwards. */
++/* Write fixed-width fields without allocation or recursion through printf. */
+ static void
+-pup_hex64(uint64_t v)
++pup_queue_hex64(uint64_t v)
+ {
+ 	static const char digits[] = "0123456789abcdef";
+-	char b[17];
+-	int i;
+ 
+-	for (i = 15; i >= 0; i--) {
+-		b[i] = digits[v & 15u];
+-		v >>= 4;
++	for (int shift = 60; shift >= 0; shift -= 4) {
++		pup_put(digits[(v >> shift) & 15u]);
+ 	}
+-	b[16] = '\0';
+-	picasso_usb_panic_write(b, 16);
++}
++
++static void
++pup_hex64(uint64_t v)
++{
++	pup_queue_hex64(v);
++	picasso_usb_panic_flush();
++}
++
++/* Make the first diagnostic transfer self-contained. In particular, do
++ * not spend a bulk transfer on "caller=0x" without also sending its value. */
++static void
++pup_panic_header(uint64_t caller, uint64_t elr, uint64_t esr, uint64_t far,
++    uint64_t thread, unsigned int reason, uint32_t wifi_stage)
++{
++#define PUP_LITERAL(s) pup_puts((s), sizeof(s) - 1)
++	PUP_LITERAL("PICASSO PANIC caller=0x");
++	pup_queue_hex64(caller);
++	PUP_LITERAL(" ELR_EL1=0x");
++	pup_queue_hex64(elr);
++	PUP_LITERAL(" ESR_EL1=0x");
++	pup_queue_hex64(esr);
++	PUP_LITERAL(" FAR_EL1=0x");
++	pup_queue_hex64(far);
++	PUP_LITERAL(" thread=0x");
++	pup_queue_hex64(thread);
++	PUP_LITERAL(" reason=0x");
++	pup_queue_hex64(reason);
++	PUP_LITERAL(" wifi_down=0x");
++	pup_queue_hex64(wifi_stage);
++	PUP_LITERAL("\r\n");
++#undef PUP_LITERAL
++	picasso_usb_panic_flush();
+ }
+ 
+ /* Build 484 proved the post-WMI ARM64 SError is NOT the CE3 buffer reuse:
+@@ -2875,34 +2898,34 @@
+ picasso_usb_panic_enter(const char *fmt, unsigned int reason,
+     unsigned long caller)
+ {
++	uint64_t esr, far, elr;
+ 	int n = 0;
+ 
+ 	if (!pu_panic_active) return;
+-	{
+-		unsigned long esr1 = 0, far1 = 0;
+-
+-		__asm__ volatile ("mrs %0, ESR_EL1" : "=r"(esr1));
+-		__asm__ volatile ("mrs %0, FAR_EL1" : "=r"(far1));
+-		picasso_usb_panic_write("\r\nESR_EL1=", 9);
+-		pup_hex64(esr1);
+-		picasso_usb_panic_write(" FAR_EL1=", 9);
+-		pup_hex64(far1);
+-		picasso_usb_panic_write("\r\n", 2);
+-	}
+-	picasso_usb_panic_write("\r\nPICASSO PANIC caller=0x", 25);
+-	pup_hex64((uint64_t)caller);
+-	picasso_usb_panic_write(" reason=0x", 10);
+-	pup_hex64((uint64_t)reason);
+-	picasso_usb_panic_write("\r\nfmt: ", 7);
++	__asm__ volatile ("mrs %0, ESR_EL1" : "=r"(esr));
++	__asm__ volatile ("mrs %0, FAR_EL1" : "=r"(far));
++	__asm__ volatile ("mrs %0, ELR_EL1" : "=r"(elr));
++	uint32_t *stage = &picasso_wifi_down_stage;
++	pup_panic_header(caller, elr, esr, far, (uintptr_t)current_thread(), reason,
++	    stage != NULL ? __atomic_load_n(stage, __ATOMIC_ACQUIRE) : 0);
++	pup_puts("fmt: ", sizeof("fmt: ") - 1);
+ 	if (fmt != NULL) {
+-		while (n < 400 && fmt[n] != '\0') n++;
+-		picasso_usb_panic_write(fmt, n);
++		while (n < 400 && fmt[n] != '\0') {
++			if (fmt[n] == '\n' && (n == 0 || fmt[n - 1] != '\r')) {
++				pup_put('\r');
++			}
++			pup_put(fmt[n++]);
++		}
+ 	} else {
+-		picasso_usb_panic_write("(null)", 6);
++		pup_puts("(null)", sizeof("(null)") - 1);
+ 	}
+-	picasso_usb_panic_write("\r\n", 2);
+-	picasso_usb_panic_smmu_dump();
++	pup_puts("\r\n", 2);
+ 	picasso_usb_panic_flush();
++	/* On an asynchronous external abort, further bus reads may themselves
++	 * abort before XNU can save and emit its ordinary panic backtrace. */
++	if (((esr >> 26) & 0x3fu) != 0x2fu) {
++		picasso_usb_panic_smmu_dump();
++	}
+ }
+ 
+ void

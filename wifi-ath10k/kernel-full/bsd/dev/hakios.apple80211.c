@@ -83,6 +83,20 @@ enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3,
 
 static const char interface_name[16] = "en0";   /* (bsd/dev/hakios.net.c makes one interface, and that is its name) */
 
+/* Last link-down notification boundary, not the origin of a pending SError.
+ * Publish in RAM without invoking the console or taking another driver lock. */
+enum { DOWN_ENTER = 1, DOWN_ALLOCATED, DOWN_STATE_RETURNED, DOWN_SSID,
+       DOWN_BSSID, DOWN_LINK, DOWN_DONE };
+uint32_t picasso_wifi_down_stage;
+
+static void
+down_stage(int status, uint32_t stage)
+{
+	if (status != 1) {
+		__atomic_store_n(&picasso_wifi_down_stage, stage, __ATOMIC_RELEASE);
+	}
+}
+
 static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
@@ -639,16 +653,23 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 	case HAKIOS_STA_LINK: {
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
+		down_stage(status, DOWN_ENTER);
 		struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 
+		down_stage(status, DOWN_ALLOCATED);
 		if (state != NULL) {
 			hakios_sta_state(state);
+			down_stage(status, DOWN_STATE_RETURNED);
 			link.rssi = status == 1 ? state->bss.rssi : 0;
 			kfree_data(state, sizeof(*state));
 		}
+		down_stage(status, DOWN_SSID);
 		post(EVENT_SSID_CHANGED, NULL, 0);
+		down_stage(status, DOWN_BSSID);
 		post(EVENT_BSSID_CHANGED, NULL, 0);
+		down_stage(status, DOWN_LINK);
 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
+		down_stage(status, DOWN_DONE);
 		break;
 	}
 	}
