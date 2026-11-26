@@ -18,6 +18,10 @@ ORIGINAL_SHA256 = 'f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969
 SLIDE = -0x1000000
 SANDBOX = 'com.apple.security.sandbox'
 NETWORK = 'com.apple.iokit.IONetworkingFamily'
+IOSURFACE = 'com.apple.iokit.IOSurface'
+IOSURFACE_FC_END_VA = 0xfffffff005b9c304
+IOSURFACE_FC_END_OLD = bytes.fromhex('2201088b')
+IOSURFACE_FC_END_NEW = bytes.fromhex('2201018b')
 OLD_CLASS = b'AppleARMWatchdogTimer'
 NATIVE_CLASS = b'PicassoWatchdogDriver'
 ATOM_VA = 0xfffffff005838818
@@ -63,6 +67,64 @@ def qualify_native(native, data, image):
         target, = struct.unpack('<Q', read_at(native, data, image, vptr + slot * 8, 8))
         require(target == names[name], 'Linked watchdog vtable does not use its real native class/client')
     require(NATIVE_CLASS + b'\0' in data, 'Missing actual native metaclass name')
+
+
+def adapt_iosurface_fastcreate(native, original, candidate, plan):
+    """Repair the retained IOSurface client-memory end calculation.
+
+    iPadOS 17 validates client memory from the page-aligned base, but forms
+    the end from the unaligned input address plus the already rounded span.
+    That over-validates by the leading page offset and sporadically rejects
+    valid fast-create backing when the extra bytes cross a VM region boundary.
+    Use the same aligned base for the end; no pixel-layout field changes.
+    """
+    require(sha(original) == ORIGINAL_SHA256, 'Unaudited original kernelcache')
+    require(plan.get('original_sha256') == ORIGINAL_SHA256 and plan.get('slide') == SLIDE,
+            'Prelink identity or slide mismatch')
+    require(IOSURFACE in plan.get('components', []), 'IOSurface component is not selected')
+    require(plan.get('candidate_sha256') == sha(candidate), 'Stale prelink report')
+    require('picasso_iosurface_fastcreate' not in plan, 'IOSurface fast-create already adapted')
+    old_image, new_image = native.macho(original), native.macho(candidate)
+    require(read_at(native, original, old_image, IOSURFACE_FC_END_VA, 4) == IOSURFACE_FC_END_OLD,
+            'Unexpected original IOSurface fast-create end calculation')
+    candidate_va = IOSURFACE_FC_END_VA + SLIDE
+    extents = [e for e in plan['extents'] if e['module'] == IOSURFACE and e['segment'] == '__TEXT_EXEC'
+               and e['va'] <= candidate_va and candidate_va + 4 <= e['va'] + e['size']]
+    require(len(extents) == 1, 'IOSurface fast-create instruction is outside the selected text')
+    extent = extents[0]
+    text = read_at(native, candidate, new_image, extent['va'], extent['size'])
+    require(text.count(IOSURFACE_FC_END_OLD) == 1, 'Ambiguous IOSurface fast-create end instruction')
+    offset = native.backed_offset(new_image['segments'], candidate_va, 4, len(candidate))
+    require(candidate[offset:offset + 4] == IOSURFACE_FC_END_OLD,
+            'Candidate IOSurface fast-create instruction mismatch')
+    result = candidate[:offset] + IOSURFACE_FC_END_NEW + candidate[offset + 4:]
+    restored = result[:offset] + IOSURFACE_FC_END_OLD + result[offset + 4:]
+    require(restored == candidate and len(result) == len(candidate), 'Unexpected extra IOSurface mutation')
+    report = copy.deepcopy(plan)
+    report['picasso_iosurface_fastcreate'] = {
+        'schema': 1, 'component': IOSURFACE,
+        'scope': 'client-memory validation end uses aligned base',
+        'original_instruction_va': hex(IOSURFACE_FC_END_VA),
+        'candidate_instruction_va': hex(candidate_va),
+        'file_offset': offset, 'bytes': 4,
+        'old_instruction_hex': IOSURFACE_FC_END_OLD.hex(),
+        'new_instruction_hex': IOSURFACE_FC_END_NEW.hex(),
+        'before_candidate_sha256': sha(candidate), 'after_candidate_sha256': sha(result),
+        'only_instruction_bytes_changed': True, 'original_source_modified': False,
+        'runtime_qualified': False,
+    }
+    report['candidate_sha256'] = sha(result)
+    return result, report
+
+
+def verify_iosurface_fastcreate(native, original, candidate, plan):
+    rule = plan.get('picasso_iosurface_fastcreate', {})
+    require(rule.get('schema') == 1 and rule.get('after_candidate_sha256') == sha(candidate),
+            'Missing or stale IOSurface fast-create report')
+    image = native.macho(candidate)
+    offset = native.backed_offset(image['segments'], IOSURFACE_FC_END_VA + SLIDE, 4, len(candidate))
+    require(candidate[offset:offset + 4] == IOSURFACE_FC_END_NEW,
+            'Missing IOSurface aligned-end repair')
 
 
 def adapt_policy(native, original, candidate, plan):
@@ -172,6 +234,8 @@ def build(native, emitter, args):
         initializers[identifier] = int(address, 0)
     candidate, plan = emitter.emit(args.kernel.read_bytes(), original, args.root, args.slide, initializers)
     qualify_native(native, candidate, native.macho(candidate))
+    candidate, plan = adapt_iosurface_fastcreate(native, original, candidate, plan)
+    verify_iosurface_fastcreate(native, original, candidate, plan)
     candidate, plan = adapt_policy(native, original, candidate, plan)
     verify_candidate(native, original, candidate, plan)
     verify_network_stack(native, original, candidate, plan)
