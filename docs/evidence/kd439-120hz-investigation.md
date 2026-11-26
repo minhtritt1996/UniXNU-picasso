@@ -84,3 +84,21 @@ The direct-scanout latch mechanism (NativeLegacyDisplay completeLatch/latchTick)
 - fastcreate selector-6: diagnosed (input ABI understood, output expansion correct in design) but padding experiments were confounded by the fence-latency bistability; re-evaluate after the interrupt fix.
 - Hog permanence: still needed for final release quality (launchctl absent in rootfs; offline policy/seed regeneration path), but no longer blocking the 120 Hz goal.
 - Minor: cosmetic diff-artifact `+` at NativeAdrenoDvfs.h line 48 — compiles correctly by accident (unary plus), clean up when touching the file.
+
+## 2026-11-26 late — GPU INTERRUPT WIRED AND VALIDATED (W19)
+
+Step 1 validated the theory cheaply: 2ms hangcheck kernel collapsed GPU jobs over 8ms from ~42% to 9/1474 (max 13.5ms), stalls dropped 679→8, and the uniform 505ms quantization disappeared.
+
+Step 2 wired the real interrupt: stock kgsl_3d0 SPI 0x12c (GIC INTID 332, level-high) attached via armcpu_spi_attach after service publication; handler acknowledges RBBM_INT_0_STATUS via RBBM_INT_CLEAR_CMD; mask 0x03d0e242→0x03d0e342 adds CP_SW bit 8.
+
+Validation on hardware (kernel ea3d0781...):
+- irq=2956, fenceirq=2956 — exactly one interrupt per fence
+- interrupt-driven wakeups replace periodic: wake_irq=91, wake_periodic=0
+- GPU jobs over 8ms: 1/2957 (was ~42%)
+- settings continuous scrolling: median 8025us, 14/15 under 9ms — true 120Hz cadence
+- fastcreate failures in this run: 0 (to be confirmed across boots — possibly a pipeline-timing symptom)
+- overall frame median 8587us vs 96728us in the bad equilibrium
+
+Integrated into main: Adreno620Cp.cpp, NativeAdrenoPublish.cpp, NativeLegacyDisplay.cpp (frame counter probe). Validated boot.img preserved at release/boot-w19-gpuirq.img.
+
+Residual classes under investigation (W19b): idle-touch phase gaps (33-50ms, fence_us clean — pacing or input latency), transition stalls (one 1105ms), repeated-run stability across fresh boots.
