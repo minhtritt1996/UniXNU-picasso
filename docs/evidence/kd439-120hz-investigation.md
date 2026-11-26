@@ -24,3 +24,9 @@ Every large stall (0.2-1.6 s) is bracketed by a storm of:
 - tx_flush/disk5 I/O errors appear in BOTH pristine and edited payloads — environmental/volume-state, not caused by payload editing.
 - CDC console commands can be corrupted by interleaved kernel prints — measurement harness must verify acceptance per command and retry (W17's measure/ harness implements this: tty auto-detect, ACK/retry, screenshot-verified unlock).
 - W16's 41ff789: always-on vsync lateness counters + display event 11 per-subtype late_us + aggregated disabled in offline launch policy + scripts/picasso-stall-hunt.py.
+
+## ABI shim decode (root cause anatomy)
+- iOS16 LOCK struct = 0xa68 = **2664 bytes — exactly the out=2664 in every failing call**.
+- iPadOS17 LOCK struct = 0xc68 = 3176 bytes. The kernel driver is 17-ABI; backboardd is 16-ABI.
+- The shim (picasso_ios16_lock/picasso_ios16_limits in unixnu-source-kernel.patch ~line 6065-6125) exists to narrow 17-ABI output into the 16-ABI struct, and picasso_surface_lock_selector() explicitly includes selector 6 among intercepted selectors (0/2/4/6/7/34).
+- Failure anatomy: validation rejects the call with kIOReturnBadArgument BEFORE the shim narrowing can run — either the output-size validation expects 0xc68 and refuses the 0xa68 buffer, or the hook does not trigger on this path. The fix must let the iOS16-sized call through the validation gate so the shim can do its narrowing job.
