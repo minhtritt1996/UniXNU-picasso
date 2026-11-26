@@ -89,7 +89,7 @@ static void gmuTests(){
  state=GmuState{};result=AdrenoHfiSuccess;state.votesAvailable=4;assert(native_adreno620_dvfs_read(&s)==-1);state.votesAvailable=5;
 }
 static void publishTests(){
- requireLock=true;IOLockLock(g.lock);gDvfsEnabled=true;gDvfsParked=true;state.perfIndex=1;
+ gDvfsFloor=0;requireLock=true;IOLockLock(g.lock);gDvfsEnabled=true;gDvfsParked=true;state.perfIndex=1;
  nativeAdrenoDvfsWork();assert(!gDvfsParked && wakes==1 && state.perfIndex==4);
  unsigned calls=hfiCalls,reads=gpuReads;clockUs+=16000;nativeAdrenoDvfsWork();assert(hfiCalls==calls && gpuReads==reads);
  result=AdrenoHfiFirmwareError;NativeAdrenoDvfsSample s={};assert(!native_adreno620_dvfs_read(&s));
