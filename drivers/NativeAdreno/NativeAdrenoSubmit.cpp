@@ -25,8 +25,9 @@ extern "C" {volatile uint32_t native_adreno_wc_audit[6];}
 /* Fence waits: [0] calls, [1] timeouts, [2] the fence of the last timed-out wait, [3] the fence value the GPU had written then, [4] the newest fence handed out,
  * [5] the newest completed, [6] waits for a fence no job holds (observeFence path), [7] the last fence refused as never submitted. */
 extern "C" {volatile uint32_t native_adreno_fence_wait[8];}
-/* Time spent in submission stages: [0] write-combine re-assertion, [1] publishMapped, [2] useVm. */
-extern "C" {volatile uint64_t native_adreno_submit_stage[4];}
+/* Time spent in submission stages: [0] write-combine re-assertion, [1] publishMapped, [2] useVm, [3] retireCompleted,
+ * [4] the ring write, [5] the whole submission. */
+extern "C" {volatile uint64_t native_adreno_submit_stage[8];}
 /* The CP's state once a fence stopped advancing (NativeAdrenoRing::stallState): [0] the fence, [1] the timed-out waits of it so far, then
  * the ring's words. Taken at the 10th and again at the 1000th timed-out wait of the fence that is the next to complete. native_adreno_stall_mem
  * holds, from the same moment, the SMMU context's FSR, FAR (lo, hi) and FSYNR0, then for the BR IB1, the BV IB1 and the BV IB2 17 words: the
@@ -377,6 +378,14 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
 IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,
     uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock)
 {
+    const uint64_t submitStart=mach_absolute_time();
+    const IOReturn result=submitTimed(vm,buffers,count,queue,fence,clock);
+    native_adreno_submit_stage[5]+=mach_absolute_time()-submitStart;
+    return result;
+}
+IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,
+    uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock)
+{
     if(!fence)return kIOReturnBadArgument;*fence=0;
     if(!vm)vm=vm_;
     NativeAdrenoVm *const vm_=vm;   /* this submission's VM: every vm_ below is the job's own */
@@ -411,7 +420,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
         if(!known)handles[handle_count++]=buffer.handle;
     }
+    const uint64_t sweepStart=mach_absolute_time();
     IOReturn swept=retireCompleted();
+    native_adreno_submit_stage[3]+=mach_absolute_time()-sweepStart;
     if(swept)return swept;
     Job *job=free();
     if(!job)return kIOReturnNoMemory;
@@ -558,8 +569,10 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     uint32_t base=fence_issued_;
     for(unsigned i=0;i<ring_count_;++i)if((int32_t)(ring(i)->lastSubmitted()-base)>0)base=ring(i)->lastSubmitted();
     const uint32_t number=(value=base)+1;
+    const uint64_t ringStart=mach_absolute_time();
     status=a6xx_?target->submit(words,word_count,&value):
         preemption()?target->submitFramed(words,word_count,number,&value):target->submitFramed(words,word_count,&value);
+    native_adreno_submit_stage[4]+=mach_absolute_time()-ringStart;
     if(status) {
         if(!value)fence_issued_=base;
         /* A poisoned ring may already have consumed the WPTR write, so the
