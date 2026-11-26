@@ -171,6 +171,8 @@ offline_disabled_jobs = [
   "com.apple.RestoreRemoteServices.restoreserviced",
   "com.apple.SepUpdateTimer",
   "com.apple.accessoryd",
+  # Power/duet aggregation spins on this incomplete port; keep it off the UI hot path.
+  "com.apple.aggregated",
   "com.apple.applecamerad",
   "com.apple.avconferenced",
   "com.apple.backupd",

@@ -45,6 +45,7 @@ static IOService *activeDisplay;
 static IOPlatformDevice *activeNub;
 static bool initialized, screenReleased;
 static unsigned reportCounts[12][2];
+static unsigned vsyncReportCounts[8][2];
 static IORegistryEntry *displayChosen;
 static bool scaleAdded, rotationAdded;
 
@@ -148,7 +149,18 @@ extern "C" void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t byte
         IOLog("PICASSO_DISPLAY copy sample=%u ticks=%llu hz=%llu stored_bytes=%llu\n",sample,ticks,hz,bytes);
     }
 }
-extern "C" void native_legacy_vsync_observed(unsigned event, unsigned hz) { report(11, event, hz, 0); }
+extern "C" void native_legacy_vsync_observed(unsigned event, unsigned hz, uint64_t late_us) {
+    /* event=11 carries its sub-event in a. Budget those sub-events independently
+     * so boot-time arm/start/refresh samples cannot hide the first sent/late tick. */
+    if (event < sizeof(vsyncReportCounts) / sizeof(vsyncReportCounts[0])) {
+        unsigned sample = takeReport(&vsyncReportCounts[event][0]);
+        if (sample) IOLog("PICASSO_DISPLAY event=11 sample=%u a=%llx b=%llx c=%llx failure=%u\n",
+            sample, (unsigned long long)event, (unsigned long long)hz,
+            (unsigned long long)late_us, 0);
+        return;
+    }
+    report(11, event, hz, late_us);
+}
 extern "C" void native_legacy_frame_observed(unsigned kind, uint64_t pixels, uint64_t minx, uint64_t miny, uint64_t maxx, uint64_t maxy) {
     if(kind!=2)picasso_hid_frame_presented();
     // A substantial rendered UI, not the centered logo or a blank, ends boot input.

@@ -56,7 +56,7 @@ extern "C" void native_legacy_retirement_failed(IOService *);
 extern "C" void native_legacy_vsync_notify(void *display,uint64_t timestamp,uint64_t continuousTime,uint64_t interval);
 // The unchanged original setDisplayRefreshProperties: publishes IOMFBDisplayRefresh from slot 301 (getRefreshAttributes below).
 extern "C" bool native_legacy_set_refresh_properties(void *display);
-extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz);
+extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz,uint64_t late_us);
 extern "C" uint64_t mach_continuous_time(void);
 /* Per-frame timeline for the GPU scanout hand-off (boot arg picasso-frame-trace=1; default off, no output
  * and no work when absent). One line per completed GPU-served frame:
@@ -327,6 +327,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     IOTimerEventSource *vsyncTimer=nullptr;
     uint64_t vsyncInterval=0,vsyncNext=0;
     unsigned vsyncHz=0,pumpTicks=0;
+    /* Cheap always-on software-vsync health counters, written and read on this
+     * display work loop (no atomics or locking needed). */
+    uint64_t vsyncSent=0,vsyncLate=0,vsyncIdle=0,vsyncLateUsTotal=0;
+    uint32_t vsyncMaxLateUs=0,vsyncLastLateUs=0;
     bool vsyncArmed=false;
     /* wf131 measured the compositor kicking the swap queue three times with the client queue
      * at +5592 still empty every time, so the tick that stands in for the absent panel
@@ -347,21 +351,30 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(armPrints<8){++armPrints;printf("PICASSO_DISPLAY vsync: arm timer=%p armed=%d wanted=%d kicked=%d\n",vsyncTimer,int(vsyncArmed),int(vsyncWanted()),int(vsyncKicked));}
         if(!vsyncTimer || vsyncArmed || !vsyncActive())return;
         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
-        vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
+        vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz,0);
     }
     static void vsyncFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->vsyncTick();}
     void vsyncTick() {
         vsyncArmed=false;
         if(!vsyncTimer)return;
-        if(!vsyncActive()){native_legacy_vsync_observed(2,vsyncHz);return;}
+        if(!vsyncActive()){++vsyncIdle;native_legacy_vsync_observed(2,vsyncHz,0);return;}
         const uint64_t now=mach_absolute_time();
+        const uint64_t due=vsyncNext;
+        uint64_t lateNs=0;
+        if(due && now>due)absolutetime_to_nanoseconds(now-due,&lateNs);
+        const uint32_t lateUs=(uint32_t)(lateNs/1000);
+        ++vsyncSent;
+        if(lateUs) {
+            ++vsyncLate;vsyncLateUsTotal+=lateUs;vsyncLastLateUs=lateUs;
+            if(lateUs>vsyncMaxLateUs)vsyncMaxLateUs=lateUs;
+        }
         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
-        native_legacy_vsync_observed(1,vsyncHz);
+        native_legacy_vsync_observed(1,vsyncHz,lateUs);
         // A lost submission kick must not require another user frame to recover.
         // Pump once a second; the presenter owns timeout and completion identity.
         if(vsyncHz && (++pumpTicks%vsyncHz)==0)kickSwapQueue();
         vsyncNext+=vsyncInterval;
-        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz);}
+        if(vsyncNext<=now){vsyncNext=now+vsyncInterval;native_legacy_vsync_observed(3,vsyncHz,lateUs);}
         vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
     }
     void startVsync() {
@@ -373,7 +386,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!timer)return;
         if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
         nanoseconds_to_absolutetime(1000000000ull/hz,&vsyncInterval);
-        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
+        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz,0);
         // A client may already have registered: arm under the gate, like the registration does.
         loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
             static_cast<NativeLegacyDisplay *>(owner)->armVsync();return kIOReturnSuccess;
@@ -577,7 +590,7 @@ public:
         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
         words[0]=interval;words[1]=machTime;
         if(fixed || locked==1){words[2]=interval;words[3]=machTime;}
-        native_legacy_vsync_observed(5,hz);
+        native_legacy_vsync_observed(5,hz,0);
         return true;
     }
     // A swap the client submitted while the previous one was still on its way (transferred) is not kicked by the family again: without the
@@ -731,8 +744,9 @@ public:
                     const uint64_t now=mach_absolute_time();
                     if(directLastFlip){uint64_t ns=0;absolutetime_to_nanoseconds(now-directLastFlip,&ns);directPeriodUs=ns/1000;
                 if(directPeriodUs>40000 && directPeriodUs<2000000)
-                    printf("PICASSO_DPU_STALL flip=%u gap_us=%llu fence_us=%llu latch_us=%llu\n",directFlips,
-                        (unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,(unsigned long long)directLatchLastUs);}
+                    printf("PICASSO_DPU_STALL flip=%u gap_us=%llu fence_us=%llu latch_us=%llu vsync_sent=%llu vsync_late=%llu vsync_maxlate_us=%u vsync_lastlate_us=%u\n",directFlips,
+                        (unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,(unsigned long long)directLatchLastUs,
+                        (unsigned long long)vsyncSent,(unsigned long long)vsyncLate,vsyncMaxLateUs,vsyncLastLateUs);}
                     directLastFlip=now;
                     native_legacy_swap_stage(1);
                     native_legacy_frame_observed(3,0,0,0,0,0);
@@ -1250,8 +1264,9 @@ public:
             const uint64_t now=mach_absolute_time();
             if(directLastFlip){uint64_t ns=0;absolutetime_to_nanoseconds(now-directLastFlip,&ns);directPeriodUs=ns/1000;
                 if(directPeriodUs>40000 && directPeriodUs<2000000)
-                    printf("PICASSO_DPU_STALL flip=%u gap_us=%llu fence_us=%llu latch_us=%llu\n",directFlips,
-                        (unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,(unsigned long long)directLatchLastUs);}
+                    printf("PICASSO_DPU_STALL flip=%u gap_us=%llu fence_us=%llu latch_us=%llu vsync_sent=%llu vsync_late=%llu vsync_maxlate_us=%u vsync_lastlate_us=%u\n",directFlips,
+                        (unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,(unsigned long long)directLatchLastUs,
+                        (unsigned long long)vsyncSent,(unsigned long long)vsyncLate,vsyncMaxLateUs,vsyncLastLateUs);}
             directLastFlip=now;
             native_legacy_frame_observed(3,0,0,0,0,0);
             preActive=false;preSlot=-1;
@@ -1300,17 +1315,20 @@ public:
         latchRequest=nullptr;pendingSlot=-1;shownSlot=-1;preActive=false;preSlot=-1;directOn=false;gDirectDisplay=nullptr;
     }
     void directFrameStats() {
-        printf("PICASSO_DPU_FRAME n=%u period_us=%llu fence_us=%llu latch_us=%llu flips=%u\n",
+        printf("PICASSO_DPU_FRAME n=%u period_us=%llu fence_us=%llu latch_us=%llu flips=%u vsync_sent=%llu vsync_late=%llu vsync_maxlate_us=%u vsync_lastlate_us=%u\n",
             directFlips,(unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,
-            (unsigned long long)directLatchLastUs,directFlips);
+            (unsigned long long)directLatchLastUs,directFlips,
+            (unsigned long long)vsyncSent,(unsigned long long)vsyncLate,vsyncMaxLateUs,vsyncLastLateUs);
     }
     void directStats() {
         static unsigned prints;
         if(prints>=200)return;
         ++prints;
-        printf("PICASSO_DPU flips=%u maps=%u mapfails=%u fallbacks=%u latch_timeouts=%u latch_us_total=%llu latch_us_max=%llu\n",
+        printf("PICASSO_DPU flips=%u maps=%u mapfails=%u fallbacks=%u latch_timeouts=%u latch_us_total=%llu latch_us_max=%llu vsync_sent=%llu vsync_late=%llu vsync_maxlate_us=%llu vsync_late_us_total=%llu\n",
             directFlips,directMaps,directMapFails,directFallbacks,directLatchTimeouts,
-            (unsigned long long)directLatchUs,(unsigned long long)directLatchMax);
+            (unsigned long long)directLatchUs,(unsigned long long)directLatchMax,
+            (unsigned long long)vsyncSent,(unsigned long long)vsyncLate,
+            (unsigned long long)vsyncMaxLateUs,(unsigned long long)vsyncLateUsTotal);
     }
     bool startHardware() override {
         unsigned enabled=0;
