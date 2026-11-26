@@ -310,8 +310,11 @@ void governorThread(void *, wait_result_t) {
                 while (want + 1 < l.count && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[l.count - 1] * gFramePct) ++want;
             // Background timer work can exceed 10% in a single 16 ms window.
             // Let measured demand select its OPP; only explicit interaction
-            // keeps a P domain boosted. The frame floor above remains active.
-            if (d > 0 && boost) want = l.count - 1;
+            // keeps a domain boosted. The frame floor above remains active.
+            // Domain 0 joins the boost: XNU spreads the compositor's frame
+            // production across all eight cores, so P-only boosting left the
+            // first frames of a gesture on the silver cluster's idle clock.
+            if (boost) want = l.count - 1;
             if (want > cur[d]) {
                 cur[d] = want; down[d] = 0; setLevel(d, want); ++changes[d];
             } else if (want < cur[d]) {
