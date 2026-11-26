@@ -1135,8 +1135,20 @@ IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArg
 static uint32_t gTunnelCalls[32];
 static uint64_t gTunnelTime[32];
 extern "C" {extern volatile uint64_t native_adreno_submit_stage[12];}
+extern "C" {extern volatile uint32_t native_adreno_job_time[8];extern volatile uint64_t native_adreno_slow_jobs[16][8];}
 extern "C" void native_adreno_tunnel_profile_dump(void)
 {
+    printf("PICASSO_GPU jobtime n=%u stamped=%u over8=%u over16=%u over33=%u over100=%u max_us=%u slow=%u\n",
+        native_adreno_job_time[0],native_adreno_job_time[1],native_adreno_job_time[2],native_adreno_job_time[3],
+        native_adreno_job_time[4],native_adreno_job_time[5],native_adreno_job_time[6],native_adreno_job_time[7]);
+    for(unsigned i=0;i<16;++i) {
+        const volatile uint64_t *r=native_adreno_slow_jobs[i];
+        if(!r[1])continue;
+        printf("PICASSO_GPU slowjob fence=%u ibs=%u src=%u us=%llu bytes=%llu pid=%u level=%u queue=%llu at_us=%llu seen_us=%llu\n",
+            unsigned(r[0]&0xffffffffu),unsigned((r[0]>>32)&0xff),unsigned((r[0]>>52)&0xf),(unsigned long long)r[1],
+            (unsigned long long)r[2],unsigned(r[3]&0xffffffffu),unsigned((r[3]>>40)&0xff),(unsigned long long)r[4],
+            (unsigned long long)r[5],(unsigned long long)r[6]);
+    }
     for(unsigned i=0;i<10;++i) {
         uint64_t ns=0;absolutetime_to_nanoseconds(native_adreno_submit_stage[i],&ns);
         printf("PICASSO_GPU submitstage %u us=%llu\n",i,(unsigned long long)(ns/1000));

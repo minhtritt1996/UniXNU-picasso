@@ -711,7 +711,10 @@ public:
                     latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
                     ++directFlips;directFenceUs=fenceNs/1000;
                     const uint64_t now=mach_absolute_time();
-                    if(directLastFlip){uint64_t ns=0;absolutetime_to_nanoseconds(now-directLastFlip,&ns);directPeriodUs=ns/1000;}
+                    if(directLastFlip){uint64_t ns=0;absolutetime_to_nanoseconds(now-directLastFlip,&ns);directPeriodUs=ns/1000;
+                if(directPeriodUs>40000 && directPeriodUs<2000000)
+                    printf("PICASSO_DPU_STALL flip=%u gap_us=%llu fence_us=%llu latch_us=%llu\n",directFlips,
+                        (unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,(unsigned long long)directLatchLastUs);}
                     directLastFlip=now;
                     native_legacy_swap_stage(1);
                     native_legacy_frame_observed(3,0,0,0,0,0);
@@ -1227,7 +1230,10 @@ public:
             latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
             ++directFlips;directFenceUs=fenceNs/1000;
             const uint64_t now=mach_absolute_time();
-            if(directLastFlip){uint64_t ns=0;absolutetime_to_nanoseconds(now-directLastFlip,&ns);directPeriodUs=ns/1000;}
+            if(directLastFlip){uint64_t ns=0;absolutetime_to_nanoseconds(now-directLastFlip,&ns);directPeriodUs=ns/1000;
+                if(directPeriodUs>40000 && directPeriodUs<2000000)
+                    printf("PICASSO_DPU_STALL flip=%u gap_us=%llu fence_us=%llu latch_us=%llu\n",directFlips,
+                        (unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,(unsigned long long)directLatchLastUs);}
             directLastFlip=now;
             native_legacy_frame_observed(3,0,0,0,0,0);
             preActive=false;preSlot=-1;
