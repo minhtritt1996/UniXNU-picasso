@@ -26,8 +26,8 @@ extern "C" {volatile uint32_t native_adreno_wc_audit[6];}
  * [5] the newest completed, [6] waits for a fence no job holds (observeFence path), [7] the last fence refused as never submitted. */
 extern "C" {volatile uint32_t native_adreno_fence_wait[8];}
 /* Time spent in submission stages: [0] write-combine re-assertion, [1] publishMapped, [2] useVm, [3] retireCompleted,
- * [4] the ring write, [5] the whole submission. */
-extern "C" {volatile uint64_t native_adreno_submit_stage[8];}
+ * [4] the ring write, [5] the whole submission, [6] buffer validation, [7] job holds, [8] the IB log, [9] audit and wire prints. */
+extern "C" {volatile uint64_t native_adreno_submit_stage[12];}
 /* The CP's state once a fence stopped advancing (NativeAdrenoRing::stallState): [0] the fence, [1] the timed-out waits of it so far, then
  * the ring's words. Taken at the 10th and again at the 1000th timed-out wait of the fence that is the next to complete. native_adreno_stall_mem
  * holds, from the same moment, the SMMU context's FSR, FAR (lo, hi) and FSYNR0, then for the BR IB1, the BV IB1 and the BV IB2 17 words: the
@@ -400,6 +400,7 @@ IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSu
     uint64_t *handles=scratch_handles_;size_t handle_count=0;
     uint32_t *words=scratch_words_;size_t word_count=0;
     static_assert(sizeof(scratch_words_)/sizeof(scratch_words_[0])>=SubmitMaxBuffers*(1+SubmitIbWords),"ring words");
+    const uint64_t validateStart=mach_absolute_time();
     for(size_t i=0;i<count;++i) {
         const NativeAdrenoSubmitBuffer &buffer=buffers[i];
         if(!buffer.handle || !buffer.bytes || (buffer.bytes&3) || buffer.bytes>SubmitMaxIbBytes)
@@ -420,12 +421,14 @@ IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSu
         for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
         if(!known)handles[handle_count++]=buffer.handle;
     }
+    native_adreno_submit_stage[6]+=mach_absolute_time()-validateStart;
     const uint64_t sweepStart=mach_absolute_time();
     IOReturn swept=retireCompleted();
     native_adreno_submit_stage[3]+=mach_absolute_time()-sweepStart;
     if(swept)return swept;
     Job *job=free();
     if(!job)return kIOReturnNoMemory;
+    const uint64_t holdStart=mach_absolute_time();
     for(size_t i=0;i<handle_count;++i) {
         IOReturn status=vm_->holdJob(handles[i]);
         if(status) {
@@ -434,6 +437,8 @@ IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSu
         }
         ++stats_.references_held;
     }
+    native_adreno_submit_stage[7]+=mach_absolute_time()-holdStart;
+    const uint64_t auditStart=mach_absolute_time();
     uint32_t value=0;
     /* int-070: the first IB word as the kernel's cacheable alias and DRAM see it before any maintenance, then DRAM after the CPU
      * caches over every mapped BO are cleaned and invalidated. The board shows the last submission's record on a stall. */
@@ -521,6 +526,7 @@ IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSu
     }
     /* The coherence sample reads the first IB's word through a fresh uncached mapping before and after the publication: every 64th
      * submission only (two such mappings per submission were CPU time on every frame). */
+    native_adreno_submit_stage[9]+=mach_absolute_time()-auditStart;
     static uint32_t coherence_turn;
     const bool sample=!(coherence_turn++&63);
     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
@@ -548,6 +554,7 @@ IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSu
     /* The ring this job goes to (the first ring alone unless the board turned the switch on). */
     const unsigned index=preemption()?ringForPriority():0;
     NativeAdrenoRing *const target=ring(index);
+    const uint64_t logStart=mach_absolute_time();
     {
         const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28];
         (void)vm_->peekWords(buffers[0].iova,head,28);
@@ -556,6 +563,7 @@ IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSu
         for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
         native_adreno_ib_log_count=native_adreno_ib_log_count+1;
     }
+    native_adreno_submit_stage[8]+=mach_absolute_time()-logStart;
     const uint64_t useStart=mach_absolute_time();
     status=useVm(vm,clock);
     native_adreno_submit_stage[2]+=mach_absolute_time()-useStart;
