@@ -1141,6 +1141,11 @@ extern "C" void native_adreno_tunnel_profile_dump(void)
     printf("PICASSO_GPU jobtime n=%u stamped=%u over8=%u over16=%u over33=%u over100=%u max_us=%u slow=%u\n",
         native_adreno_job_time[0],native_adreno_job_time[1],native_adreno_job_time[2],native_adreno_job_time[3],
         native_adreno_job_time[4],native_adreno_job_time[5],native_adreno_job_time[6],native_adreno_job_time[7]);
+    printf("PICASSO_GPU fencewake irq=%llu fenceirq=%llu passes=%llu wake_irq=%llu slept=%llu timeout=%llu wake_periodic=%llu switches=%llu\n",
+        (unsigned long long)native_adreno_fence_wake[0],(unsigned long long)native_adreno_fence_wake[1],
+        (unsigned long long)native_adreno_fence_wake[2],(unsigned long long)native_adreno_fence_wake[3],
+        (unsigned long long)native_adreno_fence_wake[4],(unsigned long long)native_adreno_fence_wake[5],
+        (unsigned long long)native_adreno_fence_wake[6],(unsigned long long)native_adreno_fence_wake[7]);
     for(unsigned i=0;i<16;++i) {
         const volatile uint64_t *r=native_adreno_slow_jobs[i];
         if(!r[1])continue;

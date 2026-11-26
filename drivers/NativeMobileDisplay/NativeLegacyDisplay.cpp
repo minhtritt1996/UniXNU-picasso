@@ -516,6 +516,27 @@ public:
         printf("PICASSO_SDE intf1");
         for(uint32_t o=0;o<=0x40;o+=4)printf(" %x",sdeRead(m,0x6b800+o));
         printf("\n");
+        /* INTF frame/line counters answer the real panel scanout rate, unlike the
+         * software timer or the ambiguous display-event fields. Enable the frame
+         * counter when firmware left it off, then compare it across a timed sleep. */
+        const uint32_t intf=0x6b800;
+        const uint32_t ctlBefore=sdeRead(m,intf+0xa8);
+        if(!ctlBefore) {
+            m[(intf+0xa8)/4]=3;
+            __asm__ volatile("dsb sy":::"memory");
+        }
+        const uint32_t frame0=sdeRead(m,intf+0xac),line0=sdeRead(m,intf+0xb0);
+        const uint64_t t0=mach_absolute_time();
+        IOSleep(1000);
+        const uint64_t t1=mach_absolute_time();
+        const uint32_t frame1=sdeRead(m,intf+0xac),line1=sdeRead(m,intf+0xb0);
+        const uint32_t ctlAfter=sdeRead(m,intf+0xa8);
+        uint64_t elapsedNs=0;absolutetime_to_nanoseconds(t1-t0,&elapsedNs);
+        const uint32_t frames=frame1-frame0;
+        const uint64_t milliHz=elapsedNs?((uint64_t)frames*1000000000000ull)/elapsedNs:0;
+        printf("PICASSO_SDE framecount ctl=%x/%x frames=%u/%u delta=%u lines=%u/%u elapsed_ns=%llu milli_hz=%llu\n",
+            ctlBefore,ctlAfter,frame0,frame1,frames,line0,line1,
+            (unsigned long long)elapsedNs,(unsigned long long)milliHz);
         map->release();
         IOMemoryDescriptor *vbif=IOMemoryDescriptor::withPhysicalAddress(0xaeb0000,0x1040,kIODirectionInOut);
         IOMemoryMap *vmap=vbif?vbif->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;

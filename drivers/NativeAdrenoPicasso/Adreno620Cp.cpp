@@ -23,6 +23,7 @@
  * physical address around every hand-off, exactly like Adreno620Gmu.cpp.
  * Nothing here frees or remaps a buffer the GPU may still read. */
 #include "Adreno620Firmware.h"
+#include "Adreno620Board.h"
 #include "Adreno620Probe.h"
 #include "Adreno620ProbeCore.h"
 #include "NativeAdrenoABI.h"
@@ -122,6 +123,9 @@ extern "C" volatile int native_gpu_addon3_stage, native_gpu_addon3_status;
 /* The cold GMU restart (Adreno620Gmu.cpp) and the restart-hook registry (NativeAdrenoPublish.cpp). */
 extern "C" int native_adreno620_gmu_restart(void);
 extern "C" void native_adreno_set_restart(IOReturn (*)(void *, NativeAdrenoRing *, uint32_t), void *);
+extern "C" void native_adreno_gpu_interrupt(uint32_t status);
+extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *)
+    __attribute__((weak_import));
 /* sheng-staged-apps=1 (zzy-staged-system-apps.patch): the one-time copy of the OS volume's staged
  * system apps into Data. Stage 1 copying, 2 complete, 3 already complete, -1 no source, -2 out of
  * memory. Reported with the periodic GPU counters so a boot that never finishes the copy is visible. */
@@ -207,7 +211,7 @@ constexpr uint32_t kGmuCgcDelay = 0x00010111u;
 constexpr uint32_t kGmuCgcHyst = 0x00005555u;
 constexpr uint32_t kGxOffBits = (1u << 6) | (1u << 7);  /* GDSC power off, clock off */
 constexpr uint32_t kRbCntl = 0x0000020Cu;               /* BUFSZ(32K) | BLKSZ(32) */
-constexpr uint32_t kIntMask = 0x03D0E242u;              /* A6XX_INT_MASK for a620 */
+constexpr uint32_t kIntMask = 0x03D0E342u;              /* A6XX_INT_MASK for a620, plus CP_SW (bit 8) for completion passes */
 constexpr uint32_t kApriv = 0x0000006Eu;                /* BIT(6)|5|3|2|1 */
 constexpr uint32_t kCpProtectCntl = 0x0000000Bu;        /* PROT_EN|FAULT_ON_VIOL|INF_SPAN */
 
@@ -1775,6 +1779,51 @@ NativeAdrenoSubmit gSubmit;
 NativeAdrenoVm *gPublishedVm = nullptr;
 bool gServicePublished = false;
 
+/* Picasso's GPU completion interrupt. The stock DTS gives kgsl_3d0 interrupt
+ * SPI 0x12c, type 4 (level high); Adreno620Board.cpp records it and
+ * gicIntId() makes it INTID 332. The handler runs in primary interrupt context,
+ * so it only reads RBBM_INT_0_STATUS (a6xx.xml 0x0201), acknowledges exactly
+ * those bits through RBBM_INT_CLEAR_CMD (0x0037), and asks the publish layer
+ * for the threaded completion pass. CP_CACHE_FLUSH_TS is bit 20 and CP_SW is
+ * bit 8; kIntMask carries both. */
+volatile uint32_t gGpuIrqCount[4];
+void gpuIrq(void *)
+{
+    if (!gState || !gState->gpu.base) return;
+    const uint32_t status = gpuRead(A620_RBBM_INT_0_STATUS);
+    __atomic_fetch_add(&gGpuIrqCount[0], 1, __ATOMIC_RELAXED);
+    if (!status) {
+        __atomic_fetch_add(&gGpuIrqCount[3], 1, __ATOMIC_RELAXED);
+        return;
+    }
+    gpuWrite(A620_RBBM_INT_CLEAR_CMD, status);
+    barrier();
+    __atomic_fetch_add(&gGpuIrqCount[1], 1, __ATOMIC_RELAXED);
+    if (status & (1u << 20)) __atomic_fetch_add(&gGpuIrqCount[2], 1, __ATOMIC_RELAXED);
+    native_adreno_gpu_interrupt(status);
+}
+
+bool armGpuIrq()
+{
+    if (!gState || !gState->started || !gServicePublished) return false;
+    if (!armcpu_spi_attach) {
+        printf("PICASSO_GPU irq: attach unavailable\n");
+        return false;
+    }
+    const uint32_t pending = gpuRead(A620_RBBM_INT_0_STATUS);
+    if (pending) gpuWrite(A620_RBBM_INT_CLEAR_CMD, pending);
+    gpuWrite(A620_RBBM_INT_0_MASK, kIntMask);
+    barrier();
+    uint32_t readback = 0;
+    uint64_t router = 0;
+    const uint32_t intid = adreno620::gicIntId(adreno620::interrupt(adreno620::InterruptGpu).spi);
+    const int rc = armcpu_spi_attach(intid, false, gpuIrq, nullptr, &readback, &router);
+    printf("PICASSO_GPU irq: intid=%u rc=%x pending=%08x mask=%08x readback=%08x router=%llx\n",
+        intid, unsigned(rc), pending, gpuRead(A620_RBBM_INT_0_MASK), readback,
+        static_cast<unsigned long long>(router));
+    return rc == 0;
+}
+
 /* Publish the live GPU context through the production service: the same VM,
  * ring and submit object the A740 board hands over, with this chip's device
  * information. No user client can submit yet (the Metal plugin is not part of
@@ -2351,6 +2400,11 @@ extern "C" int native_adreno620_cp_start(void)
         }
         printf("PICASSO_GPU cp: metal published\n");
     }
+
+    /* The publish layer's fence_call exists only after publishGpu(); attach the
+     * physical completion interrupt after publication so the first interrupt can
+     * immediately schedule the threaded retirement pass. */
+    armGpuIrq();
 
     /* One user client of the published service, submitting through the A620
      * plain profile (sheng-gpu-client-test=1). */
