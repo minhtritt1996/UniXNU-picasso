@@ -1045,8 +1045,13 @@ IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArg
 /* Cumulative count and time of each tunneled ABI method, printed by the CDC ps command. */
 static uint32_t gTunnelCalls[32];
 static uint64_t gTunnelTime[32];
+extern "C" {extern volatile uint64_t native_adreno_submit_stage[4];}
 extern "C" void native_adreno_tunnel_profile_dump(void)
 {
+    for(unsigned i=0;i<3;++i) {
+        uint64_t ns=0;absolutetime_to_nanoseconds(native_adreno_submit_stage[i],&ns);
+        printf("PICASSO_GPU submitstage %u us=%llu\n",i,(unsigned long long)(ns/1000));
+    }
     for(uint32_t m=0;m<32;++m) {
         if(!gTunnelCalls[m])continue;
         uint64_t ns=0;absolutetime_to_nanoseconds(gTunnelTime[m],&ns);
