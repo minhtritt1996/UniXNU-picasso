@@ -51,3 +51,12 @@ Entries are 40 bytes at stride 0x28, layout: fn ptr (8), scalarInputCount, struc
 
 ## Latch-timing corroboration of 120 Hz scanout
 The direct-scanout latch mechanism (NativeLegacyDisplay completeLatch/latchTick) polls SDE register bit at 0x2000+0x18 until the hardware finishes committing the new scanout address — inherently bounded by the scanout vsync period. latch_us therefore measures scanout pickup latency, not copy bandwidth. Observed latch values max ~8.8ms (never higher across all measurement history) corroborate ~120 Hz scanout: at 78 Hz (12.8ms period) latches would sometimes reach ~12.8ms, at 60 Hz up to ~16.6ms — never seen. Combined with the hex-decode resolution (b=0x78=120), scanout rate should be treated as confirmed 120 Hz unless the frame counter says otherwise. Note: 500us polling granularity adds minor quantization but the latch is bookkeeping-only (early retire already unblocks the compositor), so it does not gate frame production.
+
+## Endgame integration checklist (prepared ahead of worker report)
+1. Cherry-pick/merge worker fixes onto main; verify no conflicts in drivers/NativeMobileDisplay and patches/unixnu-source-kernel.patch
+2. Export any build-tree kernel edits through the proper patch export path (W18's fastcreate instrumentation currently lives only in its build tree — must be exported before integration)
+3. Build release image in the worker tree (warm object cache) or fresh main checkout; verify kernel embedded in boot.img actually carries the fixes (check build date/strings in the mach-o, the W17 stale-image trap)
+4. Validation measurement protocol: boot, verify unlock by screenshot BEFORE driving, verify each CDC command acceptance, no screenshots during timing capture, auto-detect ttyACM port, kill stale serial holders first
+5. Pass criteria: no PICASSO_SURF BadArgument failures; no >100ms flip gaps during steady interaction after boot settles; dasd/aggregated absent or negligible in ps samples; frame period median ~8.3ms during continuous scroll
+6. Hog permanence: launchctl disable proves causality but is runtime-only; the release needs either a fresh data seed (offline_disabled_jobs now includes com.apple.aggregated in board.toml) or a payload-side policy db patch
+7. Hand to user for real-world confirmation with fastboot boot (never flash)
