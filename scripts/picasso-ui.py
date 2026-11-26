@@ -19,10 +19,16 @@ import time
 import zlib
 
 WIDTH, HEIGHT = 1080, 2400
-HEADER_RE = re.compile(r'^PICASSO_SHOT (\d+) (\d+) (rgb565le) (\d+) ([0-9a-fA-F]{8})$')
-DATA_RE = re.compile(r'^PICASSO_SHOT_D ([0-9a-fA-F]{8}) ([A-Za-z0-9+/=]+)$')
-END_RE = re.compile(r'^PICASSO_SHOT_END (\d+) ([0-9a-fA-F]{8})$')
-ABORT_RE = re.compile(r'^PICASSO_SHOT_ABORT\b')
+SHOT_CHUNK = 360
+# The kernel prefixes every frame with a monotonically increasing id and every
+# binary chunk with a sequence number. The expressions intentionally use
+# search(), not match(): when the lossy console mirror drops a newline a chunk
+# can still be recovered after unrelated prefix bytes on the same host line.
+HEADER_RE = re.compile(r'PICASSO_SHOT (\d+) (\d+) (\d+) rgb565le (\d+) ([0-9a-fA-F]{8}) (\d+)')
+DATA_RE = re.compile(r'PICASSO_SHOT_([DR]) (\d+) (\d+) ([0-9a-fA-F]{8}) ([A-Za-z0-9+/=]+)')
+END_RE = re.compile(r'PICASSO_SHOT_END (\d+) (\d+) ([0-9a-fA-F]{8})')
+ABORT_RE = re.compile(r'PICASSO_SHOT_ABORT\b')
+RERR_RE = re.compile(r'PICASSO_SHOT_RERR\b')
 
 
 class UIError(RuntimeError):
@@ -88,47 +94,87 @@ def touch_y(y):
     return y * 20320 // HEIGHT
 
 
+def new_shot_state():
+    return {'header': None, 'pieces': {}, 'ended': False, 'abort': None, 'rerr': False, 'source': None}
+
+
+def scan_shot_line(line, state):
+    """Scan one host line, recovering framed data even after a lost newline."""
+    if 'PICASSO_SHOT_SOURCE' in line:
+        state['source'] = line.strip()
+    match = HEADER_RE.search(line)
+    if match:
+        state['header'] = {
+            'id': int(match.group(1)), 'width': int(match.group(2)), 'height': int(match.group(3)),
+            'size': int(match.group(4)), 'crc': int(match.group(5), 16), 'chunks': int(match.group(6)),
+        }
+        state['pieces'] = {}
+        state['ended'] = False
+        return
+    header = state.get('header')
+    match = DATA_RE.search(line)
+    if match and header and int(match.group(2)) == header['id']:
+        offset = int(match.group(4), 16)
+        sequence = int(match.group(3))
+        if offset % SHOT_CHUNK == 0 and sequence == offset // SHOT_CHUNK:
+            try:
+                piece = base64.b64decode(match.group(5), validate=True)
+            except ValueError:
+                return
+            if len(piece) <= SHOT_CHUNK:
+                state['pieces'][offset] = piece
+        return
+    match = END_RE.search(line)
+    if match and header and int(match.group(1)) == header['id']:
+        state['ended'] = True
+        state['end_size'] = int(match.group(2))
+        state['end_crc'] = int(match.group(3), 16)
+        return
+    if ABORT_RE.search(line):
+        state['abort'] = line.strip()
+    if RERR_RE.search(line):
+        state['rerr'] = True
+
+
+def shot_missing(state):
+    header = state.get('header')
+    if not header:
+        return []
+    missing = []
+    for sequence in range(header['chunks']):
+        offset = sequence * SHOT_CHUNK
+        expected = min(SHOT_CHUNK, header['size'] - offset)
+        piece = state['pieces'].get(offset)
+        if expected <= 0 or piece is None or len(piece) != expected:
+            missing.append((offset, expected))
+    return missing
+
+
+def assemble_shot(state):
+    header = state.get('header')
+    if not header or not state.get('ended'):
+        raise UIError('incomplete PICASSO_SHOT frame')
+    missing = shot_missing(state)
+    if missing:
+        raise UIError(f'frame is missing {len(missing)} chunks, first at {missing[0][0]}')
+    payload = bytearray()
+    for sequence in range(header['chunks']):
+        payload.extend(state['pieces'][sequence * SHOT_CHUNK])
+    if len(payload) != header['size'] or len(payload) != state.get('end_size'):
+        raise UIError(f'frame payload is {len(payload)} bytes, expected {header["size"]}')
+    if crc32(payload) != header['crc'] or crc32(payload) != state.get('end_crc'):
+        raise UIError('frame crc mismatch')
+    return header['width'], header['height'], 'rgb565le', bytes(payload)
+
+
 def parse_shot_lines(lines):
     """Decode one framed shot from iterable text lines; return (w,h,fmt,payload)."""
-    header = None
-    pieces = {}
-    ended = False
+    state = new_shot_state()
     for raw in lines:
-        line = raw.strip('\r\n')
-        match = HEADER_RE.match(line)
-        if match:
-            header = tuple(match.groups())
-            pieces = {}
-            continue
-        match = DATA_RE.match(line)
-        if match and header:
-            offset = int(match.group(1), 16)
-            pieces[offset] = base64.b64decode(match.group(2), validate=True)
-            continue
-        match = END_RE.match(line)
-        if match and header:
-            ended = True
-            break
-        if ABORT_RE.match(line):
-            raise UIError(line)
-    if not header or not ended:
-        raise UIError('incomplete PICASSO_SHOT frame')
-    width, height, fmt, size_text, crc_text = header
-    width, height, size = int(width), int(height), int(size_text)
-    payload = bytearray()
-    offset = 0
-    for at in sorted(pieces):
-        if at != offset:
-            raise UIError(f'frame gap at {offset:#x}, next chunk {at:#x}')
-        piece = pieces[at]
-        payload.extend(piece)
-        offset += len(piece)
-    if len(payload) != size:
-        raise UIError(f'frame payload is {len(payload)} bytes, expected {size}')
-    expected_crc = int(crc_text, 16)
-    if crc32(payload) != expected_crc:
-        raise UIError('frame crc mismatch')
-    return width, height, fmt, bytes(payload)
+        scan_shot_line(raw.strip('\r\n'), state)
+    if state.get('abort'):
+        raise UIError(state['abort'])
+    return assemble_shot(state)
 
 
 class PicassoUI:
@@ -226,36 +272,54 @@ class PicassoUI:
         if not 1 <= scale <= 8:
             raise UIError('scale must be 1..8')
         self.write_command(f'shot {scale}')
-        lines = []
-        started = False
-        finished = False
-
-        def done(_acc):
-            return finished
-
-        self.line_count = 0
+        state = new_shot_state()
 
         def scan(line):
-            nonlocal started, finished
-            lines.append(line)
-            if HEADER_RE.match(line):
-                started = True
-            if END_RE.match(line):
-                finished = True
-            if ABORT_RE.match(line):
-                raise UIError(line)
+            scan_shot_line(line, state)
+            if state.get('abort'):
+                raise UIError(state['abort'])
 
-        # collect_lines cannot use a mutable scan closure, so drive lines_until directly.
-        def dummy():
-            return finished
         try:
-            for line in self.lines_until(dummy, timeout):
+            for line in self.lines_until(lambda: state['ended'] or bool(state['abort']), timeout):
                 scan(line)
         except UIError:
             raise
-        if not started or not finished:
+        if not state.get('header') or not state.get('ended'):
             raise UIError('shot did not produce a complete frame')
-        return parse_shot_lines(lines)
+
+        # The console mirror is lossy under unrelated kernel logging. Ask the
+        # kernel to replay only the missing 360-byte chunks; each replay carries
+        # the same frame id and sequence number as the original stream.
+        for retry_round in range(4):
+            missing = shot_missing(state)
+            if not missing:
+                break
+            if retry_round == 3:
+                raise UIError(f'frame still missing {len(missing)} chunks after re-requests')
+            for offset, size in missing:
+                frame_id = state['header']['id']
+                self.write_command(f'shot-part {frame_id} {offset} {size}')
+                before = state['pieces'].get(offset)
+                answered = False
+
+                def done():
+                    return answered or state['rerr'] or bool(state['abort'])
+
+                try:
+                    for line in self.lines_until(done, 2.0):
+                        scan(line)
+                        if state['pieces'].get(offset) is not before:
+                            answered = True
+                except UIError:
+                    # A timeout for one chunk is recovered by the next round;
+                    # an in-band abort remains fatal.
+                    if state.get('abort'):
+                        raise
+                state['rerr'] = False
+        missing = shot_missing(state)
+        if missing:
+            raise UIError(f'frame still missing {len(missing)} chunks after re-requests')
+        return assemble_shot(state)
 
     def shot(self, output, scale=3, timeout=30):
         width, height, fmt, payload = self.shot_payload(scale, timeout)

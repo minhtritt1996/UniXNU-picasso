@@ -1,15 +1,25 @@
 --- a/bsd/dev/picasso_usb.c
 +++ b/bsd/dev/picasso_usb.c
-@@ -2621,6 +2621,221 @@
+@@ -2621,6 +2621,297 @@
  	}
  }
  
 +
 +/* UI screen capture worker. The CDC command path only queues this thread; the
 + * thread does the slow scanout copy/downscale and paces its base64 burst so the
-+ * ordinary console ring and watchdog poller keep running. */
++ * ordinary console ring and watchdog poller keep running. Frames carry an
++ * identifier and per-chunk sequence numbers, and the last frame stays resident
++ * so the host can re-request small pieces lost by the best-effort console ring. */
 +static volatile uint32_t ud_shot_busy;
 +static uint32_t ud_shot_scale;
++static uint32_t ud_shot_id;
++static vm_offset_t ud_shot_cache;
++static volatile uint32_t ud_shot_ready_id;
++static uint32_t ud_shot_cache_bytes, ud_shot_cache_crc;
++static uint32_t ud_shot_cache_width, ud_shot_cache_height;
++
++#define UD_SHOT_B64_BINARY_CHUNK 360u
++#define UD_SHOT_MAX_BYTES (6u * 1024u * 1024u)
 +
 +static uint32_t
 +ud_crc32_update(uint32_t crc, const uint8_t *data, uint32_t size)
@@ -46,7 +56,7 @@
 +{
 +	for (unsigned tries = 0; tries < 1500; tries++) {
 +		const uint64_t pending = pur_ring.total - ud.tx_pos;
-+		if (pending < 48u * 1024u) {
++		if (pending < 8u * 1024u) {
 +			return true;
 +		}
 +		picasso_usb_console_drive_poll();
@@ -55,42 +65,56 @@
 +	return false;
 +}
 +
-+#define UD_SHOT_B64_BINARY_CHUNK 360u
-+#define UD_SHOT_MAX_BYTES (6u * 1024u * 1024u)
++static bool
++ud_shot_emit_piece(char kind, uint32_t id, uint32_t offset, const uint8_t *data, uint32_t size)
++{
++	char line[40 + (UD_SHOT_B64_BINARY_CHUNK * 4 / 3) + 8];
++	if (!ud_shot_ring_room() || size > UD_SHOT_B64_BINARY_CHUNK) {
++		return false;
++	}
++	const uint32_t sequence = offset / UD_SHOT_B64_BINARY_CHUNK;
++	int length = snprintf(line, sizeof(line), "PICASSO_SHOT_%c %u %u %08x ",
++	    kind, id, sequence, offset);
++	if (length <= 0 || (unsigned)length >= sizeof(line)) {
++		return false;
++	}
++	length += (int)ud_base64_encode(data, size, line + length);
++	line[length++] = '\n';
++	picasso_usb_log_write(line, (uint32_t)length);
++	return true;
++}
 +
 +static bool
-+ud_shot_emit(const uint8_t *data, uint32_t size)
++ud_shot_emit(uint32_t id, const uint8_t *data, uint32_t size)
 +{
-+	char line[24 + (UD_SHOT_B64_BINARY_CHUNK * 4 / 3) + 4];
-+	uint32_t offset = 0;
-+	unsigned batch = 0;
-+	while (offset < size) {
-+		if (!ud_shot_ring_room()) {
-+			return false;
-+		}
++	for (uint32_t offset = 0; offset < size; offset += UD_SHOT_B64_BINARY_CHUNK) {
 +		uint32_t count = size - offset;
 +		if (count > UD_SHOT_B64_BINARY_CHUNK) {
 +			count = UD_SHOT_B64_BINARY_CHUNK;
 +		}
-+		int length = snprintf(line, sizeof(line), "PICASSO_SHOT_D %08x ", offset);
-+		if (length <= 0 || (unsigned)length >= sizeof(line)) {
++		if (!ud_shot_emit_piece('D', id, offset, data + offset, count)) {
 +			return false;
 +		}
-+		length += (int)ud_base64_encode(data + offset, count, line + length);
-+		line[length++] = '\n';
-+		picasso_usb_log_write(line, (uint32_t)length);
-+		offset += count;
-+		if (++batch == 4) {
-+			batch = 0;
-+			/* Four short lines are about two KiB. Let the normal poller drain
-+			 * that burst before queuing more, rather than filling the 256 KiB
-+			 * mirror ring and depending on overwrite behavior. */
-+			if (!ud_shot_ring_room()) {
-+				return false;
-+			}
-+		}
++		/* Roughly half a kilobyte per millisecond leaves most of the mirror
++		 * ring and USB polling budget for ordinary kernel logging. */
++		ud_sleep_ms(1);
 +	}
 +	return true;
++}
++
++static void
++ud_shot_convert_row(const uint8_t *source, uint32_t out_width, unsigned scale, uint8_t *output)
++{
++	for (uint32_t column = 0; column < out_width; column++) {
++		const uint32_t pixel = *(const uint32_t *)(const void *)(source + (uint64_t)column * scale * 4u);
++		const unsigned red = (pixel >> 16) & 0xffu;
++		const unsigned green = (pixel >> 8) & 0xffu;
++		const unsigned blue = pixel & 0xffu;
++		const uint16_t packed = (uint16_t)(((red & 0xf8u) << 8) |
++		    ((green & 0xfcu) << 3) | (blue >> 3));
++		output[column * 2u] = (uint8_t)packed;
++		output[column * 2u + 1u] = (uint8_t)(packed >> 8);
++	}
 +}
 +
 +static void
@@ -99,71 +123,103 @@
 +	extern volatile uint64_t picasso_snapshot_virtual;
 +	extern volatile uint32_t picasso_snapshot_width, picasso_snapshot_height, picasso_snapshot_stride;
 +	extern void native_legacy_direct_snapshot(void) __attribute__((weak_import));
++	extern uint64_t native_legacy_direct_frame_info(uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));
++	extern unsigned native_legacy_direct_read_row(uint64_t, uint32_t, void *, uint32_t) __attribute__((weak_import));
 +	const unsigned scale = ud_shot_scale ? ud_shot_scale : 3;
-+	vm_offset_t output = 0;
++	const uint32_t id = ud_shot_id;
++	vm_offset_t row_memory = 0;
 +	uint32_t bytes = 0;
 +	bool complete = false;
 +	uint32_t crc = 0;
++	uint32_t width = 0, height = 0, stride = 0;
++	uint64_t base = 0;
++	uint64_t direct_cookie = 0;
++	const char *source_name = "boot-fb";
 +
-+	printf("PICASSO_CDC: shot capture begin scale=%u\n", scale);
-+	if (&native_legacy_direct_snapshot) {
-+		native_legacy_direct_snapshot();
++	printf("PICASSO_CDC: shot capture begin id=%u scale=%u\n", id, scale);
++	os_atomic_store(&ud_shot_ready_id, 0, release);
++	if (!ud_shot_cache && kmem_alloc(kernel_map, &ud_shot_cache, UD_SHOT_MAX_BYTES,
++	    KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_KALLOC_DATA) != KERN_SUCCESS) {
++		printf("PICASSO_SHOT_ABORT id=%u reason=cache-memory bytes=%u\n", id, UD_SHOT_MAX_BYTES);
++		goto out;
 +	}
-+	const uint64_t base = __atomic_load_n(&picasso_snapshot_virtual, __ATOMIC_ACQUIRE);
-+	const uint32_t width = picasso_snapshot_width;
-+	const uint32_t height = picasso_snapshot_height;
-+	const uint32_t stride = picasso_snapshot_stride;
-+	if (!base || width < scale || height < scale || stride < (uint64_t)width * 4u) {
-+		printf("PICASSO_SHOT_ABORT reason=frame-unavailable base=%llx width=%u height=%u stride=%u\n",
-+		    (unsigned long long)base, width, height, stride);
++	if (&native_legacy_direct_frame_info && &native_legacy_direct_read_row) {
++		direct_cookie = native_legacy_direct_frame_info(&width, &height, &stride);
++	}
++	if (direct_cookie) {
++		source_name = "direct-slot";
++	} else {
++		if (&native_legacy_direct_snapshot) {
++			native_legacy_direct_snapshot();
++		}
++		base = __atomic_load_n(&picasso_snapshot_virtual, __ATOMIC_ACQUIRE);
++		width = picasso_snapshot_width;
++		height = picasso_snapshot_height;
++		stride = picasso_snapshot_stride;
++	}
++	if ((!direct_cookie && (!base || stride < (uint64_t)width * 4u)) ||
++	    width < scale || height < scale || !width || !height) {
++		printf("PICASSO_SHOT_ABORT id=%u reason=frame-unavailable source=%s base=%llx width=%u height=%u stride=%u\n",
++		    id, source_name, (unsigned long long)base, width, height, stride);
 +		goto out;
 +	}
 +	const uint32_t out_width = width / scale;
 +	const uint32_t out_height = height / scale;
 +	const uint64_t size64 = (uint64_t)out_width * out_height * 2u;
-+	if (!out_width || !out_height || size64 > UD_SHOT_MAX_BYTES) {
-+		printf("PICASSO_SHOT_ABORT reason=size width=%u height=%u scale=%u bytes=%llu\n",
-+		    out_width, out_height, scale, (unsigned long long)size64);
++	if (!out_width || !out_height || size64 > UD_SHOT_MAX_BYTES || (uint64_t)width * 4u > 16384u) {
++		printf("PICASSO_SHOT_ABORT id=%u reason=size width=%u height=%u scale=%u bytes=%llu\n",
++		    id, out_width, out_height, scale, (unsigned long long)size64);
 +		goto out;
 +	}
 +	bytes = (uint32_t)size64;
-+	if (kmem_alloc(kernel_map, &output, bytes, KMA_ZERO | KMA_DATA,
++	if (kmem_alloc(kernel_map, &row_memory, (uint64_t)width * 4u, KMA_ZERO | KMA_DATA,
 +	    VM_KERN_MEMORY_KALLOC_DATA) != KERN_SUCCESS) {
-+		printf("PICASSO_SHOT_ABORT reason=memory bytes=%u\n", bytes);
++		printf("PICASSO_SHOT_ABORT id=%u reason=row-memory bytes=%u\n", id, width * 4u);
 +		goto out;
 +	}
++	printf("PICASSO_SHOT_SOURCE %s width=%u height=%u stride=%u direct=%u\n",
++	    source_name, width, height, stride, direct_cookie ? 1u : 0u);
++	uint8_t *output = (uint8_t *)(uintptr_t)ud_shot_cache;
++	uint8_t *row_data = (uint8_t *)(uintptr_t)row_memory;
 +	for (uint32_t row = 0; row < out_height; row++) {
 +		uint32_t source_y = row * scale + (scale - 1) / 2;
 +		if (source_y >= height) source_y = height - 1;
-+		for (uint32_t column = 0; column < out_width; column++) {
-+			uint32_t source_x = column * scale + (scale - 1) / 2;
-+			if (source_x >= width) source_x = width - 1;
-+			const uint32_t pixel = *(volatile uint32_t *)(uintptr_t)
-+			    (base + (uint64_t)source_y * stride + (uint64_t)source_x * 4u);
-+			const unsigned red = (pixel >> 16) & 0xffu;
-+			const unsigned green = (pixel >> 8) & 0xffu;
-+			const unsigned blue = pixel & 0xffu;
-+			const uint16_t packed = (uint16_t)(((red & 0xf8u) << 8) |
-+			    ((green & 0xfcu) << 3) | (blue >> 3));
-+			const uint32_t at = (row * out_width + column) * 2u;
-+			((uint8_t *)(uintptr_t)output)[at] = (uint8_t)packed;
-+			((uint8_t *)(uintptr_t)output)[at + 1] = (uint8_t)(packed >> 8);
++		if (direct_cookie) {
++			if (!native_legacy_direct_read_row(direct_cookie, source_y, row_data, width * 4u)) {
++				printf("PICASSO_SHOT_ABORT id=%u reason=direct-read row=%u\n", id, row);
++				goto out;
++			}
++		} else {
++			row_data = (uint8_t *)(uintptr_t)(base + (uint64_t)source_y * stride);
 +		}
++		ud_shot_convert_row(row_data, out_width, scale, output + (uint64_t)row * out_width * 2u);
 +	}
-+	crc = ud_crc32_update(0, (const uint8_t *)(uintptr_t)output, bytes);
-+	printf("PICASSO_SHOT %u %u rgb565le %u %08x\n", out_width, out_height, bytes, crc);
-+	if (ud_shot_emit((const uint8_t *)(uintptr_t)output, bytes)) {
-+		printf("PICASSO_SHOT_END %u %08x\n", bytes, crc);
++	if (direct_cookie && native_legacy_direct_frame_info(&width, &height, &stride) != direct_cookie) {
++		printf("PICASSO_SHOT_ABORT id=%u reason=frame-torn\n", id);
++		goto out;
++	}
++	crc = ud_crc32_update(0, output, bytes);
++	ud_shot_cache_width = out_width;
++	ud_shot_cache_height = out_height;
++	ud_shot_cache_bytes = bytes;
++	ud_shot_cache_crc = crc;
++	os_atomic_store(&ud_shot_ready_id, id, release);
++	const uint32_t chunks = (bytes + UD_SHOT_B64_BINARY_CHUNK - 1) / UD_SHOT_B64_BINARY_CHUNK;
++	printf("PICASSO_SHOT %u %u %u rgb565le %u %08x %u\n",
++	    id, out_width, out_height, bytes, crc, chunks);
++	if (ud_shot_emit(id, output, bytes)) {
++		printf("PICASSO_SHOT_END %u %u %08x\n", id, bytes, crc);
 +		complete = true;
 +	} else {
-+		printf("PICASSO_SHOT_ABORT reason=transport bytes=%u crc=%08x\n", bytes, crc);
++		printf("PICASSO_SHOT_ABORT id=%u reason=transport bytes=%u crc=%08x\n", id, bytes, crc);
 +	}
 +out:
-+	if (output) {
-+		kmem_free(kernel_map, output, bytes);
++	if (row_memory) {
++		kmem_free(kernel_map, row_memory, width ? (uint64_t)width * 4u : 0);
 +	}
 +	os_atomic_store(&ud_shot_busy, 0, release);
-+	printf("PICASSO_CDC: shot capture end complete=%u\n", complete ? 1u : 0u);
++	printf("PICASSO_CDC: shot capture end id=%u source=%s complete=%u\n",
++	    id, source_name, complete ? 1u : 0u);
 +}
 +
 +static bool
@@ -208,6 +264,7 @@
 +		return;
 +	}
 +	ud_shot_scale = scale;
++	++ud_shot_id;
 +	thread_t thread;
 +	kern_return_t result = kernel_thread_start(ud_shot_thread, NULL, &thread);
 +	if (result != KERN_SUCCESS) {
@@ -216,25 +273,46 @@
 +		return;
 +	}
 +	thread_deallocate(thread);
-+	printf("PICASSO_UI shot accepted=1 scale=%u\n", scale);
++	printf("PICASSO_UI shot accepted=1 scale=%u id=%u\n", scale, ud_shot_id);
++}
++
++static void
++ud_request_shot_part(const char *args)
++{
++	unsigned values[3], count = 0;
++	if (!ud_parse_numbers(args, values, 3, &count) || count != 3) {
++		printf("PICASSO_SHOT_RERR reason=usage\n");
++		return;
++	}
++	const uint32_t id = values[0], offset = values[1], size = values[2];
++	if (!size || size > UD_SHOT_B64_BINARY_CHUNK || id != os_atomic_load(&ud_shot_ready_id, acquire) ||
++	    offset >= ud_shot_cache_bytes || offset + size > ud_shot_cache_bytes ||
++	    (offset % UD_SHOT_B64_BINARY_CHUNK) != 0) {
++		printf("PICASSO_SHOT_RERR id=%u offset=%u len=%u ready=%u bytes=%u\n",
++		    id, offset, size, os_atomic_load(&ud_shot_ready_id, acquire), ud_shot_cache_bytes);
++		return;
++	}
++	ud_shot_emit_piece('R', id, offset, (const uint8_t *)(uintptr_t)ud_shot_cache + offset, size);
 +}
 +
  static void
  ud_process_command(void)
  {
-@@ -2629,7 +2844,7 @@
+@@ -2629,7 +2920,7 @@
  	ud.commands++;
  	printf("PICASSO CDC: command '%s'\n", ud.cmd);
  	if (ud_command_is(ud.cmd, "help")) {
 -		printf("PICASSO CDC: commands: help | status | ps | snapshot | save-ls | gpu-table | panic-test | reset-test | hang-test | reboot-fastboot\n");
-+		printf("PICASSO CDC: commands: help | status | ps | snapshot | shot [scale] | tap X Y [MS] | swipe X1 Y1 X2 Y2 MS | save-ls | gpu-table | panic-test | reset-test | hang-test | reboot-fastboot\n");
++		printf("PICASSO CDC: commands: help | status | ps | snapshot | shot [scale] | shot-part ID OFFSET LEN | tap X Y [MS] | swipe X1 Y1 X2 Y2 MS | save-ls | gpu-table | panic-test | reset-test | hang-test | reboot-fastboot\n");
  	} else if (ud_command_is(ud.cmd, "snapshot")) {
  		ud_snapshot();
  	} else if (ud_command_is(ud.cmd, "gpu-table")) {
-@@ -2655,6 +2870,46 @@
+@@ -2655,6 +2946,48 @@
  		}
  		printf("PICASSO CDC: swipe requested horizontal=%u available=%u\n", horizontal,
  		    &picasso_hid_request_swipes != NULL ? 1u : 0u);
++	} else if (ud_command_prefix(ud.cmd, "shot-part")) {
++		ud_request_shot_part(ud.cmd + 9);
 +	} else if (ud_command_prefix(ud.cmd, "shot")) {
 +		unsigned values[1], count = 0, scale = 3;
 +		if (!ud_parse_numbers(ud.cmd + 4, values, 1, &count) || count > 1) {

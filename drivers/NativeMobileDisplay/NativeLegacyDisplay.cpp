@@ -234,6 +234,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     uint64_t latchStart=0,directClock=0;
     int shownSlot=-1,pendingSlot=-1;
     uint32_t shownStride=0;
+    uint64_t directShownGeneration=1;
     bool directOn=false,directBoot=true;
     const OriginalLegacySwapRequest *fenceFor=nullptr;
     uint32_t fenceTarget=0;
@@ -397,6 +398,23 @@ public:
         for(uint32_t y=0;y<height && uint64_t(y+1)*video.v_rowBytes<=bootMapping->getLength();++y)
             if(source->readBytes(uint64_t(y)*shownStride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4)return;
         __asm__ volatile("dsb sy":::"memory");
+    }
+    /* Read-only CDC snapshot access to the surface currently owned by the scanout pipe.
+     * The cookie changes whenever the shown slot advances, so a reader can abandon a
+     * torn frame instead of mixing two presenters. The memory is retained by its slot;
+     * a shown slot is never selected for reuse until another latch replaces it. */
+    uint64_t directFrameInfo(uint32_t *width,uint32_t *height,uint32_t *stride) {
+        if(!directOn || directBoot || shownSlot<0 || shownSlot>=int(kDirectSlots) ||
+           !directSlots[shownSlot].memory || !shownStride)return 0;
+        uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
+        if(width)*width=w;if(height)*height=h;if(stride)*stride=shownStride;
+        return (directShownGeneration<<8)|uint64_t(shownSlot+1);
+    }
+    unsigned directReadRow(uint64_t cookie,uint32_t row,void *destination,uint32_t bytes) {
+        uint32_t width=0,height=0,stride=0;
+        if(!cookie || directFrameInfo(&width,&height,&stride)!=cookie || row>=height || bytes!=uint64_t(width)*4)return 0;
+        IOMemoryDescriptor *source=directSlots[shownSlot].memory;
+        return source && source->readBytes(uint64_t(row)*stride,destination,bytes)==bytes;
     }
     // Called by the GPU client's completion (any thread): the swap finishes on the framebuffer's work loop, the
     // loop the swap queue and the vsync clients live on. The family's command gate is not reachable from this
@@ -1205,7 +1223,7 @@ public:
         const uint32_t us=uint32_t(ns/1000);
         if(us>directLatchMax)directLatchMax=us;
         directLatchUs+=us;directLatchLastUs=us;
-        shownSlot=pendingSlot;pendingSlot=-1;
+        shownSlot=pendingSlot;pendingSlot=-1;++directShownGeneration;
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
         if(latchNeedsFinish) {latchNeedsFinish=false;finishTransfer(request,true);return;}
         transferred=false;
@@ -1367,4 +1385,6 @@ IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;
 /* CDC snapshot hook: with direct scanout the GOP mapping the snapshot reads is stale; copy the
  * surface the pipe is showing into it first. */
 extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->directSnapshot();}
+extern "C" uint64_t native_legacy_direct_frame_info(uint32_t *width,uint32_t *height,uint32_t *stride) {return gDirectDisplay?gDirectDisplay->directFrameInfo(width,height,stride):0;}
+extern "C" unsigned native_legacy_direct_read_row(uint64_t cookie,uint32_t row,void *destination,uint32_t bytes) {return gDirectDisplay?gDirectDisplay->directReadRow(cookie,row,destination,bytes):0;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}

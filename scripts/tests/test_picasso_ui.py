@@ -10,12 +10,13 @@ ui = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ui)
 
 
-def frame_lines(payload, width=2, height=2, chunk=3):
-    out = [f'PICASSO_SHOT {width} {height} rgb565le {len(payload)} {ui.crc32(payload):08x}']
+def frame_lines(payload, width=2, height=2, chunk=None):
+    chunk = chunk or ui.SHOT_CHUNK
+    out = [f'PICASSO_SHOT 7 {width} {height} rgb565le {len(payload)} {ui.crc32(payload):08x} {(len(payload)+ui.SHOT_CHUNK-1)//ui.SHOT_CHUNK}']
     for offset in range(0, len(payload), chunk):
         encoded = base64.b64encode(payload[offset:offset+chunk]).decode()
-        out.append(f'PICASSO_SHOT_D {offset:08x} {encoded}')
-    out.append(f'PICASSO_SHOT_END {len(payload)} {ui.crc32(payload):08x}')
+        out.append(f'PICASSO_SHOT_D 7 {offset//ui.SHOT_CHUNK} {offset:08x} {encoded}')
+    out.append(f'PICASSO_SHOT_END 7 {len(payload)} {ui.crc32(payload):08x}')
     return out
 
 
@@ -30,9 +31,25 @@ def test_coordinates():
 
 
 def test_frame_decoder():
-    payload = bytes(range(16))
+    payload = bytes(range(16)) * 30
     w,h,fmt,decoded = ui.parse_shot_lines(frame_lines(payload))
     assert (w,h,fmt,decoded) == (2,2,'rgb565le',payload)
+
+
+def test_noisy_prefix_and_gap_detection():
+    payload = bytes(range(16))
+    lines = frame_lines(payload)
+    lines[1] = 'junk-prefix-' + lines[1]
+    w,h,fmt,decoded = ui.parse_shot_lines(lines)
+    assert decoded == payload
+    broken = frame_lines(payload)
+    del broken[1]
+    try:
+        ui.parse_shot_lines(broken)
+    except ui.UIError as error:
+        assert 'missing' in str(error)
+    else:
+        raise AssertionError('gap was not detected')
 
 
 def test_rgb565_and_png():
@@ -66,5 +83,5 @@ def test_keyboard_sequence():
 
 
 if __name__ == '__main__':
-    test_coordinates(); test_frame_decoder(); test_rgb565_and_png(); test_keyboard_sequence()
+    test_coordinates(); test_frame_decoder(); test_noisy_prefix_and_gap_detection(); test_rgb565_and_png(); test_keyboard_sequence()
     print('PASS picasso-ui coordinate, frame decoder, PNG and keyboard tests')

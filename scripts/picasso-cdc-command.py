@@ -24,6 +24,7 @@ def valid_command(command):
     import re
     return bool(
         re.fullmatch(r'shot( [1-8])?', command) or
+        re.fullmatch(r'shot-part (\d{1,10}) (\d{1,7}) (\d{1,3})', command) or
         re.fullmatch(r'tap (\d{1,4}) (\d{1,4})( \d{1,4})?', command) or
         re.fullmatch(r'swipe (\d{1,4}) (\d{1,4}) (\d{1,4}) (\d{1,4}) (\d{1,4})', command)
     )
