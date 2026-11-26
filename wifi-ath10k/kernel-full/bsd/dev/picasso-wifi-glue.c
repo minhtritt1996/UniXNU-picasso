@@ -354,109 +354,104 @@ hakios_cell_attach(void)
 	printf("LX: cellular attach skipped on picasso (WiFi-only)\n");
 }
 
-/* The CE inputs are level interrupts. Poll GICD_ISPENDR, not the WCN
- * aperture: a periodic tick alone is not permission to read a sleeping CE. */
-extern bool armcpu_spi_pending(uint32_t intid);
-extern bool hakios_wifi_icnss_ready(void);
-#define GIC_POLL_SLOTS 64
-struct gic_poll_slot {
+/* The CE inputs are real level SPIs. A timer tick is not evidence that the
+ * WCN block is awake, so the temporary unconditional poller could itself
+ * generate the external abort it was meant to service. Use the board's GIC
+ * distributor: the first-level handler only masks the line and wakes the lx
+ * IRQ thread; ath10k touches CE registers from that thread after hardware
+ * has asserted the interrupt. */
+extern int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+    uint32_t *readback, uint64_t *router);
+extern int armcpu_spi_mask(uint32_t intid);
+extern int armcpu_spi_unmask(uint32_t intid);
+extern int armcpu_spi_detach(uint32_t intid);
+extern uint64_t armcpu_spi_count(uint32_t intid);
+
+#define GIC_SPI_SLOTS 32
+struct gic_spi_slot {
 	uint32_t intid;
 	void   (*handler)(void *context, uint32_t intid);
 	void    *context;
-	volatile bool enabled;
-	uint64_t count;
 };
-static struct gic_poll_slot gic_poll_slots[GIC_POLL_SLOTS];
-static thread_t gic_poll_thread;
+static struct gic_spi_slot gic_spi_slots[GIC_SPI_SLOTS];
 
-static void
-gic_poll_once(void)
+static struct gic_spi_slot *
+gic_spi_find(uint32_t intid)
 {
-	if (!hakios_wifi_icnss_ready()) return;
-	for (unsigned i = 0; i < GIC_POLL_SLOTS; i++) {
-		struct gic_poll_slot *slot = &gic_poll_slots[i];
-
-		if (slot->enabled && slot->handler != NULL && armcpu_spi_pending(slot->intid)) {
-			slot->count++;
-			slot->handler(slot->context, slot->intid);
-		}
-	}
-}
-
-static void
-gic_poll_runs(__unused void *argument, __unused wait_result_t result)
-{
-	for (;;) {
-		gic_poll_once();
-		delay_for_interval(1000, NSEC_PER_USEC);
-	}
-}
-
-static struct gic_poll_slot *
-gic_poll_find(uint32_t intid)
-{
-	for (unsigned i = 0; i < GIC_POLL_SLOTS; i++) {
-		if (gic_poll_slots[i].intid == intid) {
-			return &gic_poll_slots[i];
+	for (unsigned i = 0; i < GIC_SPI_SLOTS; i++) {
+		if (gic_spi_slots[i].intid == intid) {
+			return &gic_spi_slots[i];
 		}
 	}
 	return NULL;
 }
 
+static void
+gic_spi_dispatch(void *argument)
+{
+	struct gic_spi_slot *slot = argument;
+	void (*handler)(void *, uint32_t) = slot->handler;
+
+	if (handler != NULL) {
+		handler(slot->context, slot->intid);
+	}
+}
+
 kern_return_t
 gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
 {
-	struct gic_poll_slot *slot;
+	struct gic_spi_slot *slot;
+	uint32_t readback = 0;
+	uint64_t router = 0;
+	int error;
 
-	(void)edge;
 	if (handler == NULL) return KERN_INVALID_ARGUMENT;
-	if ((slot = gic_poll_find(intid)) == NULL) {
-		for (unsigned i = 0; i < GIC_POLL_SLOTS; i++) {
-			if (gic_poll_slots[i].intid == 0) {
-				slot = &gic_poll_slots[i];
-				break;
-			}
+	if ((slot = gic_spi_find(intid)) != NULL) return KERN_RESOURCE_SHORTAGE;
+	for (unsigned i = 0; i < GIC_SPI_SLOTS; i++) {
+		if (gic_spi_slots[i].intid == 0) {
+			slot = &gic_spi_slots[i];
+			break;
 		}
 	}
 	if (slot == NULL) return KERN_RESOURCE_SHORTAGE;
 	slot->intid = intid;
 	slot->handler = handler;
 	slot->context = context;
-	slot->count = 0;
-	slot->enabled = false;  /* request_irq uses IRQF_NO_AUTOEN */
-	if (gic_poll_thread == THREAD_NULL) {
-		if (kernel_thread_start(gic_poll_runs, NULL, &gic_poll_thread) != KERN_SUCCESS) {
-			gic_poll_thread = THREAD_NULL;
-			return KERN_FAILURE;
-		}
-		thread_set_thread_name(gic_poll_thread, "wifi-gic-poll");
-		thread_deallocate(gic_poll_thread);
+	error = armcpu_spi_attach(intid, edge, gic_spi_dispatch, slot, &readback, &router);
+	if (error != 0) {
+		printf("LX: GIC SPI %u attach failed: %d\n", intid, error);
+		slot->intid = 0;
+		slot->handler = NULL;
+		slot->context = NULL;
+		return KERN_FAILURE;
 	}
-	printf("LX: GIC SPI %u attached to pending-bit poller\n", intid);
+	printf("LX: GIC SPI %u attached: readback %#x (group %u, enabled %u, edge %u), router %#llx\n",
+	    intid, readback, (unsigned)(readback & 1), (unsigned)((readback >> 1) & 1),
+	    (unsigned)((readback >> 2) & 1), (unsigned long long)router);
 	return KERN_SUCCESS;
 }
 
 void
 gic_v3_spi_mask(uint32_t intid)
 {
-	struct gic_poll_slot *slot = gic_poll_find(intid);
-	if (slot != NULL) slot->enabled = false;
+	(void)armcpu_spi_mask(intid);
 }
 
 void
 gic_v3_spi_unmask(uint32_t intid)
 {
-	struct gic_poll_slot *slot = gic_poll_find(intid);
-	if (slot != NULL) slot->enabled = true;
+	(void)armcpu_spi_unmask(intid);
 }
 
 void
 gic_v3_spi_detach(uint32_t intid)
 {
-	struct gic_poll_slot *slot = gic_poll_find(intid);
+	struct gic_spi_slot *slot = gic_spi_find(intid);
+
+	(void)armcpu_spi_detach(intid);
 	if (slot != NULL) {
-		slot->enabled = false;
 		slot->handler = NULL;
+		slot->context = NULL;
 		slot->intid = 0;
 	}
 }
@@ -464,6 +459,5 @@ gic_v3_spi_detach(uint32_t intid)
 uint64_t
 gic_v3_spi_count(uint32_t intid)
 {
-	struct gic_poll_slot *slot = gic_poll_find(intid);
-	return slot != NULL ? slot->count : 0;
+	return armcpu_spi_count(intid);
 }
