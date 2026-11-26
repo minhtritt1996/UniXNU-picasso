@@ -32,6 +32,7 @@ extern void thread_set_thread_name(thread_t thread, const char *name);
 
 #define HEARD_MOST      128
 #define CHANNELS_MOST   96
+#define REJOIN_MOST     20          /* involuntary losses answered before the standing network is left alone */
 
 static LCK_GRP_DECLARE(sta_lock_group, "hakios-sta");
 static LCK_MTX_DECLARE(sta_lock, &sta_lock_group);
@@ -48,6 +49,7 @@ static struct hakios_sta_scan asked_scan_what;
 static struct hakios_sta_join asked_join_what;
 static struct hakios_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
 static struct hakios_sta_join fallback;        /* ... as it was before a join that has not come through yet */
+static unsigned rejoin_tries;                  /* losses answered by joining the standing network again, since the last word from outside */
 
 static struct hakios_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
@@ -194,6 +196,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	lck_mtx_lock(&sta_lock);
 	sta_ops = ops;
 	sta_on = true;
+	rejoin_tries = 0;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	hakios_apple80211_event(HAKIOS_STA_POWER, 1);
@@ -203,6 +206,28 @@ void
 hakios_sta_lost(int error)
 {
 	hakios_apple80211_event(HAKIOS_STA_LINK, error != 0 ? error : ECONNRESET);
+	/* An access point can show us the door (a deauthentication, a disassociation) while
+	 * everything here still wants the network: the link then stayed down until the next
+	 * power cycle, which is not what iOS does. The standing network is joined again -- as
+	 * it is when the radio is turned back on -- bounded so that a network which keeps
+	 * turning us away does not spin the radio for ever; a word from outside (a join, a
+	 * scan, the power, a leave) starts the count over. */
+	if (error != 0) {
+		bool rejoin = false;
+
+		lck_mtx_lock(&sta_lock);
+		if (sta_on && standing.ssid_length != 0 && !asked_leave && !asked_power &&
+		    !asked_join && rejoin_tries < REJOIN_MOST) {
+			asked_join_what = standing;
+			asked_join = true;
+			rejoin_tries++;
+			rejoin = true;
+		}
+		lck_mtx_unlock(&sta_lock);
+		if (rejoin) {
+			thread_wakeup((event_t)&sta_ops);
+		}
+	}
 }
 
 /* ---- who wants a network ------------------------------------------------------------------------------- */
@@ -243,6 +268,8 @@ hakios_sta_ask_power(bool on)
 	asked_power_on = on;
 	if (!on) {
 		asked_scan = asked_join = asked_leave = false;
+	} else {
+		rejoin_tries = 0;
 	}
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
@@ -292,6 +319,7 @@ hakios_sta_ask_join(const struct hakios_sta_join *what)
 	asked_join_what = *what;
 	asked_join = true;
 	asked_leave = false;
+	rejoin_tries = 0;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
@@ -309,6 +337,7 @@ hakios_sta_ask_leave(void)
 	asked_join = false;
 	bzero(&asked_join_what, sizeof(asked_join_what));
 	bzero(&fallback, sizeof(fallback));
+	rejoin_tries = 0;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
