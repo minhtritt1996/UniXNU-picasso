@@ -207,6 +207,7 @@ static uint32_t dpuMap(unsigned slot,const uint64_t *pages,unsigned count) {
     IOLockUnlock(gDpuLock);
     return synced?kDpuWindow+slot*kDpuSlotBytes:0;
 }
+extern volatile uint64_t picasso_ui_first_contact_abs __attribute__((weak_import));
 class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
@@ -246,7 +247,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool preActive=false;int preSlot=-1;uint32_t preStride=0,preTarget=0;uint64_t preStart=0;
     unsigned directFlips=0,directMaps=0,directMapFails=0,directLatchTimeouts=0,directFallbacks=0;
     uint64_t directLatchUs=0,directLatchMax=0;
-    uint64_t directLastFlip=0,directFenceUs=0,directPeriodUs=0,directLatchLastUs=0;
+    uint64_t directLastFlip=0,directFenceUs=0,directPeriodUs=0,directLatchLastUs=0,directInputSeen=0;
     bool latchNeedsFinish=false;
     uint32_t bootStride=0;
     // The GOP panel's geometry, fixed from the boot video mode in startDisplay(). This line publishes
@@ -762,12 +763,13 @@ public:
                     directBoot=false;pendingSlot=slot;latchRequest=request;
                     latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
                     ++directFlips;directFenceUs=fenceNs/1000;
-                    const uint64_t now=mach_absolute_time();
+                    const uint64_t now=mach_absolute_time();noteInputFlip(now);
                     if(directLastFlip){uint64_t ns=0;absolutetime_to_nanoseconds(now-directLastFlip,&ns);directPeriodUs=ns/1000;
-                if(directPeriodUs>40000 && directPeriodUs<2000000)
-                    printf("PICASSO_DPU_STALL flip=%u gap_us=%llu fence_us=%llu latch_us=%llu vsync_sent=%llu vsync_late=%llu vsync_maxlate_us=%u vsync_lastlate_us=%u\n",directFlips,
-                        (unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,(unsigned long long)directLatchLastUs,
-                        (unsigned long long)vsyncSent,(unsigned long long)vsyncLate,vsyncMaxLateUs,vsyncLastLateUs);}
+                if(directPeriodUs>40000 && directPeriodUs<2000000) {
+                    uint64_t printNs=0;absolutetime_to_nanoseconds(now,&printNs);
+                    printf("PICASSO_DPU_STALL flip=%u time_ms=%llu gap_us=%llu fence_us=%llu latch_us=%llu vsync_sent=%llu vsync_late=%llu vsync_maxlate_us=%u vsync_lastlate_us=%u\n",directFlips,
+                        (unsigned long long)(printNs/1000000),(unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,(unsigned long long)directLatchLastUs,
+                        (unsigned long long)vsyncSent,(unsigned long long)vsyncLate,vsyncMaxLateUs,vsyncLastLateUs);}}
                     directLastFlip=now;
                     native_legacy_swap_stage(1);
                     native_legacy_frame_observed(3,0,0,0,0,0);
@@ -1282,12 +1284,13 @@ public:
             latchRequest=reinterpret_cast<const OriginalLegacySwapRequest *>(this);latchNeedsFinish=false;
             latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
             ++directFlips;directFenceUs=fenceNs/1000;
-            const uint64_t now=mach_absolute_time();
+            const uint64_t now=mach_absolute_time();noteInputFlip(now);
             if(directLastFlip){uint64_t ns=0;absolutetime_to_nanoseconds(now-directLastFlip,&ns);directPeriodUs=ns/1000;
-                if(directPeriodUs>40000 && directPeriodUs<2000000)
-                    printf("PICASSO_DPU_STALL flip=%u gap_us=%llu fence_us=%llu latch_us=%llu vsync_sent=%llu vsync_late=%llu vsync_maxlate_us=%u vsync_lastlate_us=%u\n",directFlips,
-                        (unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,(unsigned long long)directLatchLastUs,
-                        (unsigned long long)vsyncSent,(unsigned long long)vsyncLate,vsyncMaxLateUs,vsyncLastLateUs);}
+                if(directPeriodUs>40000 && directPeriodUs<2000000) {
+                    uint64_t printNs=0;absolutetime_to_nanoseconds(now,&printNs);
+                    printf("PICASSO_DPU_STALL flip=%u time_ms=%llu gap_us=%llu fence_us=%llu latch_us=%llu vsync_sent=%llu vsync_late=%llu vsync_maxlate_us=%u vsync_lastlate_us=%u\n",directFlips,
+                        (unsigned long long)(printNs/1000000),(unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,(unsigned long long)directLatchLastUs,
+                        (unsigned long long)vsyncSent,(unsigned long long)vsyncLate,vsyncMaxLateUs,vsyncLastLateUs);}}
             directLastFlip=now;
             native_legacy_frame_observed(3,0,0,0,0,0);
             preActive=false;preSlot=-1;
@@ -1335,9 +1338,20 @@ public:
         if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
         latchRequest=nullptr;pendingSlot=-1;shownSlot=-1;preActive=false;preSlot=-1;directOn=false;gDirectDisplay=nullptr;
     }
+    void noteInputFlip(uint64_t now) {
+        if (!&picasso_ui_first_contact_abs) return;
+        const uint64_t start = __atomic_load_n(&picasso_ui_first_contact_abs, __ATOMIC_ACQUIRE);
+        if (!start || start == directInputSeen || now < start) return;
+        directInputSeen = start;
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(now - start, &ns);
+        printf("PICASSO_DPU_INPUTFLIP flip=%u latency_us=%llu\n", directFlips,
+            (unsigned long long)(ns / 1000));
+    }
     void directFrameStats() {
-        printf("PICASSO_DPU_FRAME n=%u period_us=%llu fence_us=%llu latch_us=%llu flips=%u vsync_sent=%llu vsync_late=%llu vsync_maxlate_us=%u vsync_lastlate_us=%u\n",
-            directFlips,(unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,
+        uint64_t printNs=0;absolutetime_to_nanoseconds(mach_absolute_time(),&printNs);
+        printf("PICASSO_DPU_FRAME n=%u time_ms=%llu period_us=%llu fence_us=%llu latch_us=%llu flips=%u vsync_sent=%llu vsync_late=%llu vsync_maxlate_us=%u vsync_lastlate_us=%u\n",
+            directFlips,(unsigned long long)(printNs/1000000),(unsigned long long)directPeriodUs,(unsigned long long)directFenceUs,
             (unsigned long long)directLatchLastUs,directFlips,
             (unsigned long long)vsyncSent,(unsigned long long)vsyncLate,vsyncMaxLateUs,vsyncLastLateUs);
     }

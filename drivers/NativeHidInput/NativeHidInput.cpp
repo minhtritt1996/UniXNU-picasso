@@ -293,6 +293,7 @@ class NativeHidInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeHidInput)
     IOWorkLoop *inputLoop=nullptr;
     IOTimerEventSource *timer=nullptr;
+    IOTimerEventSource *touchTimer=nullptr;
     bool down=false;
     uint8_t buttons=0;   // report 2 bits held by the hardware buttons
     bool buttonsStopping=false; // serialized by inputLoop
@@ -328,7 +329,9 @@ class NativeHidInput : public IOHIDDevice {
     bool submitPendingTouch() {
         const unsigned eventsBefore=edge::digitizerDispatches;
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(pendingReport,sizeof(pendingReport),kIODirectionNone);
+        const uint64_t submitStart=mach_absolute_time();
         IOReturn result=buffer?submitReport(buffer):kIOReturnNoMemory;
+        uint64_t submitNs=0;absolutetime_to_nanoseconds(mach_absolute_time()-submitStart,&submitNs);
         OSSafeReleaseNULL(buffer);
         native_hid_input_observed(6,result);
         native_touch_hid_reports=native_touch_hid_reports+1;
@@ -342,11 +345,11 @@ class NativeHidInput : public IOHIDDevice {
         if(printed<24 || (result && touchErrorLogs<8)) {
             if(printed<24)++printed;
             if(result && touchErrorLogs<8)++touchErrorLogs;
-            printf("PICASSO_HID touch source=%s seq=%u down=%u entries=%u id=%u flags=%u x=%u y=%u result=%x dispatches=%u\n",
+            printf("PICASSO_HID touch source=%s seq=%u down=%u entries=%u id=%u flags=%u x=%u y=%u result=%x dispatches=%u submit_us=%llu\n",
                 physical?"physical":"virtual",pendingSeq,pendingCount,(unsigned)pendingReport[61],
                 (unsigned)pendingReport[2],(unsigned)pendingReport[1],
                 (unsigned)(pendingReport[3]|(pendingReport[4]<<8)),
-                (unsigned)(pendingReport[5]|(pendingReport[6]<<8)),(unsigned)result,edge::digitizerDispatches-eventsBefore);
+                (unsigned)(pendingReport[5]|(pendingReport[6]<<8)),(unsigned)result,edge::digitizerDispatches-eventsBefore,(unsigned long long)(submitNs/1000));
         }
         if(result!=kIOReturnSuccess){touchRetry=true;return false;}
         lastSeq=pendingSeq;touchPending=false;
@@ -361,12 +364,18 @@ class NativeHidInput : public IOHIDDevice {
     // watching the seqlock any more (it woke the work loop every 8 ms for nothing).
     static void touchNotify(void *context) {
         NativeHidInput *self=static_cast<NativeHidInput *>(context);
-        if(self && self->inputLoop)self->inputLoop->runAction(&NativeHidInput::touchAction,self);
+        // Do not synchronously round-trip through the input workloop here. The
+        // synthetic producer is itself timer-paced; waiting for every report to
+        // be consumed before re-arming multiplied the nominal 16 ms period into
+        // about 72 ms. Wake the digitizer workloop for the next millisecond and
+        // let it drain the seqlock snapshot there, preserving workloop
+        // serialization without coupling producer pacing to queue latency.
+        if(self && self->touchTimer)self->touchTimer->setTimeoutMS(1);
     }
-    static IOReturn touchAction(OSObject *owner,void *,void *,void *,void *) {
-        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
+    static void touchTick(OSObject *owner,IOTimerEventSource *source) {
+        NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return;
         self->touchSend();
-        return kIOReturnSuccess;
+        if(self->touchRetry || native_touch_seq!=self->lastSeq)source->setTimeoutMS(1);
     }
     void touchSend() {
         NativeHidInput *self=this;
@@ -552,8 +561,11 @@ public:
         if(touchOnly||touchEnabled){setProperty("Built-In",true);setProperty("DisplayIntegrated",true);setProperty("DigitizerCollectionDispatch",true);setProperty("SurfaceWidth",0x00458000ULL,32);setProperty("SurfaceHeight",0x009a6666ULL,32);}
         if(!IOHIDDevice::start(provider))return false;
         timer=IOTimerEventSource::timerEventSource(this,tick);
-        if(!timer || inputLoop->addEventSource(timer)!=kIOReturnSuccess) {
-            OSSafeReleaseNULL(timer);IOHIDDevice::stop(provider);return false;
+        touchTimer=IOTimerEventSource::timerEventSource(this,touchTick);
+        if(!timer || inputLoop->addEventSource(timer)!=kIOReturnSuccess ||
+            !touchTimer || inputLoop->addEventSource(touchTimer)!=kIOReturnSuccess) {
+            if(timer)inputLoop->removeEventSource(timer);
+            OSSafeReleaseNULL(timer);OSSafeReleaseNULL(touchTimer);IOHIDDevice::stop(provider);return false;
         }
         if(touchOnly||touchEnabled) {
             if(&native_touch_set_sink)native_touch_set_sink(&NativeHidInput::touchNotify,this);
@@ -568,6 +580,7 @@ public:
         if(!touchOnly && &native_buttons_set_sink)native_buttons_set_sink(nullptr,nullptr);
         if(!touchOnly && inputLoop)inputLoop->runAction(&NativeHidInput::stopButtons,this);
         if(timer){timer->cancelTimeout();inputLoop->removeEventSource(timer);OSSafeReleaseNULL(timer);}
+        if(touchTimer){touchTimer->cancelTimeout();inputLoop->removeEventSource(touchTimer);OSSafeReleaseNULL(touchTimer);}
         IOHIDDevice::stop(provider);
     }
     void free() override {OSSafeReleaseNULL(inputLoop);IOHIDDevice::free();}

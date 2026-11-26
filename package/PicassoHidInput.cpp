@@ -47,6 +47,7 @@ static volatile uint32_t uiRequestValid;
 static PicassoUiRequest uiRequest;
 static PicassoHidPlan uiGesture;
 static unsigned uiGestureType;
+extern "C" volatile uint64_t picasso_ui_first_contact_abs = 0;
 
 extern "C" void picasso_hid_content_presented(void) {
     unsigned expected = 0;
@@ -350,12 +351,14 @@ static void inputTick(thread_call_param_t, thread_call_param_t) {
             __atomic_load_n(&results[6], __ATOMIC_ACQUIRE));
     const bool uiWasActive = uiGesture.active;
     auto uiAction = uiGesture.poll(now, native_touch_hid_reports, reportOk, ready);
+    if (uiAction == PicassoHidPlan::Contact && uiGesture.frame == 1)
+        __atomic_store_n(&picasso_ui_first_contact_abs, mach_absolute_time(), __ATOMIC_RELEASE);
     if (uiAction != PicassoHidPlan::Idle) publishContact(uiAction == PicassoHidPlan::Contact ? 1 : 0,
         uiGesture.x(), uiGesture.y());
     if (uiWasActive && !uiGesture.active)
-        IOLog("PICASSO_HID ui %s complete reports=%u result=%x\n",
+        IOLog("PICASSO_HID ui %s complete reports=%u result=%x time_ms=%llu\n",
             uiGestureType == 1 ? "tap" : "swipe", native_touch_hid_reports,
-            __atomic_load_n(&results[6], __ATOMIC_ACQUIRE));
+            __atomic_load_n(&results[6], __ATOMIC_ACQUIRE), now);
     const bool uiPending = __atomic_load_n(&uiRequestValid, __ATOMIC_ACQUIRE) != 0;
     // Keep a one-second heartbeat even when idle. thread_call_enter() does not
     // necessarily accelerate an already delayed call, and this also lets the
