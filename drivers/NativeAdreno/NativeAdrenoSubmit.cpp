@@ -712,6 +712,17 @@ IOReturn NativeAdrenoSubmit::observeFence(uint32_t fence,const NativeAdrenoRingC
     if(result==NativeAdrenoRingFenceTimeout)return kIOReturnTimeout;
     return kIOReturnSuccess;
 }
+bool NativeAdrenoSubmit::fencePending(uint32_t fence)
+{
+    if(!attached_ || poisoned_ || !fence)return false;
+    const Job *const job=find(fence);
+    /* Two rings: a fence without a job was retired (wait() succeeds at once) or never handed out (wait() refuses it). */
+    if(preemption() && !job)return false;
+    NativeAdrenoRing *const r=job?ring(job->ring):ringOfFence(fence);
+    uint32_t done=0;
+    if(!r || r->poisoned() || fence>r->lastSubmitted() || r->fenceValue(&done))return false;
+    return done<fence;
+}
 /* A stage runs once per stalled fence: when the stage before it has run and the fence has been pending long enough. */
 static bool stage_due(uint32_t stage,uint32_t before,uint64_t pending,uint64_t after_us)
 {

@@ -256,6 +256,11 @@ public:
     /* Wait for an earlier fence without touching job references; a timeout
      * leaves every job and reference exactly as they were. */
     IOReturn observeFence(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us);
+    /* Whether the CP has still to write fence on the ring that issued it: true only for a fence a job holds (or, with one ring, one
+     * that ring handed out) whose ring's fence word is below it. A fence of the other ring that is still pending does not count, unlike
+     * the scanout's prefix. False for everything else (a retired or unknown fence, a poisoned object), where wait() has the answer.
+     * No side effect: the check of a waiter before it sleeps and of the completion pass that wakes it. */
+    bool fencePending(uint32_t fence);
     /* msm's hangcheck_handler, for the caller to run every DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms): *hung when the ring fence did not move
      * since the last check while work is pending and the CP made no progress either (a6xx_progress: IB1/IB2 base and remaining words, at
      * most DRM_MSM_HANGCHECK_PROGRESS_RETRIES (3) checks in a row on one fence). */

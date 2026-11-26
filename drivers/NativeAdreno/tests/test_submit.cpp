@@ -216,7 +216,9 @@ int main()
         CHECK(audited.size()==2 && audited[0]==p.object.spans()[0].physical && audited[1]==4096);
         CHECK(native_adreno_wc_audit[0]==submissions+1 && native_adreno_wc_audit[1]==lines+64 && native_adreno_wc_distrusted==0);
         CHECK(fixture.physical_calls==physical && fixture.cache_calls==owned && p.vm.writeCombinedTrusted());   /* no maintenance */
-        fencemem[1]=1;CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnSuccess);
+        CHECK(p.submit.fencePending(1) && !p.submit.fencePending(2));   /* one ring: pending until the CP writes it; 2 was never handed out */
+        fencemem[1]=1;CHECK(!p.submit.fencePending(1));
+        CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnSuccess && !p.submit.fencePending(1));
         dirty_lines=2;
         CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==2);
         CHECK(!p.vm.writeCombinedTrusted() && native_adreno_wc_distrusted);
