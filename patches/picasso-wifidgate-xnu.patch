@@ -1,0 +1,49 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1900,12 +1900,46 @@
+ 		thread_call_enter1_delayed(argument,argument,mach_absolute_time()+interval);
+ 	}
+ }
++
++/* W10: with wifid running, the swap pipeline stalls after three flips and
++ * wifid, backboardd and SpringBoard all sit in TH_WAIT until a ~300 s gate
++ * releases them together. The periodic snapshots only reach SpringBoard and
++ * backboardd twice inside that window and never see wifid at all. Sample the
++ * three stalled parties every 20 s for the first six minutes after the first
++ * framebuffer call so the blocking call is visible in PICASSO_STK. */
++static void
++picasso_wifidgate_fire(thread_call_param_t unused, thread_call_param_t argument)
++{
++	static unsigned taken;
++	(void)unused;
++	uint64_t uptime_ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &uptime_ns);
++	printf("PICASSO_WGATE sample=%u uptime_ms=%llu\n", taken + 1, uptime_ns / 1000000);
++	proc_t wifi = picasso_dump_named_proc("wifid");
++	if (wifi != PROC_NULL) proc_rele(wifi);
++	proc_t compositor = picasso_dump_named_proc("backboardd");
++	if (compositor != PROC_NULL) proc_rele(compositor);
++	proc_t board = picasso_dump_named_proc("SpringBoard");
++	if (board != PROC_NULL) proc_rele(board);
++	if (++taken < 18) {
++		uint64_t interval = 0;
++		nanoseconds_to_absolutetime(20ULL * NSEC_PER_SEC, &interval);
++		thread_call_enter1_delayed(argument, argument, mach_absolute_time() + interval);
++	}
++}
++
+ void picasso_notifyd_snapshot_later(void);
+ void
+ picasso_notifyd_snapshot_later(void)
+ {
+ 	static int armed;
+ 	if (__atomic_exchange_n(&armed, 1, __ATOMIC_ACQ_REL)) return;
++	thread_call_t gate = thread_call_allocate(picasso_wifidgate_fire, NULL);
++	if (gate) {
++		uint64_t interval = 0;
++		nanoseconds_to_absolutetime(20ULL * NSEC_PER_SEC, &interval);
++		thread_call_enter1_delayed(gate, gate, mach_absolute_time() + interval);
++	}
+ 	thread_call_t preferences=thread_call_allocate(picasso_preferences_snapshot_fire,NULL);
+ 	if(preferences) {
+ 		uint64_t interval=0;
