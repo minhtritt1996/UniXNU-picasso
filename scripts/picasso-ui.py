@@ -322,7 +322,16 @@ class PicassoUI:
         return assemble_shot(state)
 
     def shot(self, output, scale=3, timeout=30):
-        width, height, fmt, payload = self.shot_payload(scale, timeout)
+        # A direct-scanout capture can legitimately lose the race with a
+        # compositor latch while a transition is animating. Retry that bounded
+        # capture-level failure; transport loss is already repaired in place.
+        for attempt in range(3):
+            try:
+                width, height, fmt, payload = self.shot_payload(scale, timeout)
+                break
+            except UIError as error:
+                if attempt == 2 or not ('frame-torn' in str(error) or 'direct-read' in str(error)):
+                    raise
         rgb = rgb565le_to_rgb888(payload, width, height)
         write_png(output, width, height, rgb)
         return width, height, len(payload)
