@@ -135,3 +135,11 @@ Hardware validation (kernel be929e96, boot.img 3eedb645):
 Integrated into main. Validated release image: release/boot-w22-final.img (sha256 3eedb645...) — contains BOTH the GPU interrupt fix and the fastcreate repair.
 
 Residual under investigation (W23): no-flip gaps up to 1.8s and inputflip latencies up to 518ms persist, but measurement-validity caveat — gaps during legitimately static content are not user-visible hitches; synthetic input pauses mid-gesture confound the stall count. Attribution phase: IO/APFS blockage vs CPU scheduling vs allocation stalls, correlated against active-motion windows only.
+
+## 2026-11-26 — W23 attribution: most remaining "stalls" are measurement artifacts
+
+Decisive re-examination of the w22 run: ZERO of the six >200ms DPU_STALL gaps had actively moving touch — they are static-screen/injection-idle artifacts. fastcreate validated clean across 3 fresh boots (158-159/159 probes pass each time, zero failures, screenshots normal).
+
+Real residual: first-frame/compositor-start latency 0.2-1.0s after input, including ~300ms with the finger demonstrably moving. Negative evidence comprehensive: not GPU/fences (0-2us), not fastcreate, not cpufreq, not CPU starvation, not surface allocation. The delay is BEFORE framebuffer submission entirely.
+
+Key hypothesis under test (W24): harness artifact via input injection pacing. Synthetic swipes inject one report per ~72ms (5x slower than real) — apparent finger velocity too low to trigger immediate interactive-tracking gesture recognition; slow ambiguous gestures legitimately defer compositing until they resolve, matching the exact observed pattern "no production while moving, production after lift". Mission: pace injected reports at realistic ~15ms inside the kernel, re-measure. If latency collapses, the product is done; if not, measure backboardd compositor-thread wait channels.
