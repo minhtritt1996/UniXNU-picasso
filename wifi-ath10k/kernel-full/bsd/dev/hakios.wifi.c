@@ -5816,6 +5816,43 @@ steps_over(uint32_t done)
 }
 
 /*
+ * wifi_rejoin=N: once the network of the file is joined, leave it and join it again N times --
+ * the leave-and-join a join from Settings makes, without a person at the screen. The join the
+ * boot arguments make never leaves a live link (there is none yet), so this is the way to put
+ * the station's teardown of a joined network through its paces on a captured console.
+ */
+static struct hakios_sta_join rejoin_network;
+static uint32_t rejoin_cycles;
+
+static void
+rejoin_runs(__unused void *parameter, __unused wait_result_t result)
+{
+	for (uint32_t i = 0; i < rejoin_cycles; i++) {
+		struct hakios_sta_state *state;
+
+		sleep_ms(3000);                         /* (let the joined link carry traffic first) */
+		tell("wifi: rejoin %u of %u: the network that is joined is left\n", i + 1, rejoin_cycles);
+		hakios_sta_ask_leave();
+		for (unsigned waited = 0; waited < 100 && hakios_sta_busy(); waited++) {
+			sleep_ms(100);
+		}
+		tell("wifi: rejoin %u of %u: it is joined again\n", i + 1, rejoin_cycles);
+		hakios_sta_ask_join_standing(&rejoin_network);
+		for (unsigned waited = 0; waited < 400 && hakios_sta_busy(); waited++) {
+			sleep_ms(100);
+		}
+		if ((state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO)) != NULL) {
+			hakios_sta_state(state);
+			tell("wifi: rejoin %u of %u: phase %d, the last error %d\n", i + 1, rejoin_cycles, state->phase,
+			    state->last_error);
+			kfree_data(state, sizeof(*state));
+		}
+	}
+	tell("wifi: the rejoin test is over\n");
+	thread_terminate(current_thread());
+}
+
+/*
  * The network of the file, joined the way anybody joins one: by asking the station. iOS's Wi-Fi
  * side may ask for another later, or for none.
  */
@@ -5845,6 +5882,7 @@ join_given(uint64_t began)
 	what.ssid_length = (uint8_t)name_length;
 	what.passphrase_length = (uint8_t)passphrase_length;
 	what.security = HAKIOS_STA_WPA2_PSK;
+	rejoin_network = what;
 	error = hakios_sta_ask_join_standing(&what);
 	bzero(&what, sizeof(what));
 	for (unsigned waited = 0; error == 0 && hakios_sta_busy() && waited < 300; waited++) {
@@ -5857,6 +5895,15 @@ join_given(uint64_t began)
 	if (state->phase == HAKIOS_STA_JOINED) {
 		tell("wifi: THE NETWORK OF THE FILE IS JOINED, %llu.%llu s after the kernel began on the radio\n", (now_us() - began) /
 		    1000000, (now_us() - began) / 100000 % 10);
+		if ((rejoin_cycles = hakios_wifi_option("wifi_rejoin")) != 0) {
+			thread_t thread;
+
+			if (kernel_thread_start(rejoin_runs, NULL, &thread) == KERN_SUCCESS) {
+				tell("wifi: wifi_rejoin=%u: the leave-and-join test begins once the system runs\n", rejoin_cycles);
+			} else {
+				tell("wifi: wifi_rejoin=%u: no thread for the test\n", rejoin_cycles);
+			}
+		}
 	} else {
 		tell("wifi: THE NETWORK OF THE FILE IS NOT JOINED (%d, %d): the radio waits to be asked. The last of what was said:\n",
 		    error, state->last_error);
