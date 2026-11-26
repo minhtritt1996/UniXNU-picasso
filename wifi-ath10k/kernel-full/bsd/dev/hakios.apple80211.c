@@ -31,6 +31,7 @@
  * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
  * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
@@ -551,6 +552,17 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		if (!hakios_sta_present()) {
 			return EBUSY;
 		}
+		/* wifid repeats this ask hundreds of times while it boots (269 in one boot, which then took
+		 * 344 s to its first frame against 150 s without wifid); one all-channel scan per 10 s serves
+		 * them, the others are taken without a new scan and read the last results. */
+		static uint64_t last_everything;
+		uint64_t now = mach_absolute_time(), since_ns = 0;
+		absolutetime_to_nanoseconds(now - last_everything, &since_ns);
+		if (last_everything != 0 && since_ns < 10ull * NSEC_PER_SEC) {
+			snprintf(said, said_size, " (a scan for several names: the last scan's results)");
+			return 0;
+		}
+		last_everything = now;
 		snprintf(said, said_size, " (a scan for several names: a scan of every channel)");
 		lck_mtx_lock(&apple80211_lock);
 		result_next = 0;
