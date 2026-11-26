@@ -556,8 +556,10 @@ IOReturn NativeAdrenoSubmit::submitTimed(NativeAdrenoVm *vm,const NativeAdrenoSu
     NativeAdrenoRing *const target=ring(index);
     const uint64_t logStart=mach_absolute_time();
     {
-        const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28];
-        (void)vm_->peekWords(buffers[0].iova,head,28);
+        const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28]={};
+        static int iblog=-1;
+        if(iblog<0){unsigned value=0;iblog=PE_parse_boot_argn("sheng-gpu-iblog",&value,sizeof value) && value==1;}
+        if(iblog)(void)vm_->peekWords(buffers[0].iova,head,28);
         native_adreno_ib_log[slot][0]=target->lastSubmitted()+1;native_adreno_ib_log[slot][1]=(uint32_t)buffers[0].iova;
         native_adreno_ib_log[slot][2]=(uint32_t)(buffers[0].iova>>32);native_adreno_ib_log[slot][3]=(uint32_t)buffers[0].bytes;
         for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
