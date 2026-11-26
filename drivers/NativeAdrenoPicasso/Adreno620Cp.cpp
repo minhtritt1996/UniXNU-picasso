@@ -26,6 +26,8 @@
 #include "Adreno620Board.h"
 #include "Adreno620Probe.h"
 #include "Adreno620ProbeCore.h"
+#include "PicassoRpmh.h"
+#include "PicassoPas.h"
 #include "NativeAdrenoABI.h"
 #include "NativeAdrenoA620HwInit.h"
 #include "NativeAdrenoGpuContext.h"
@@ -396,8 +398,8 @@ ScmReply scmSipCall(uint32_t function, uint32_t arginfo, uint64_t arg0,
     register uint64_t x6 __asm__("x6") = arg6;
     register uint64_t x7 __asm__("x7") = 0;
     __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
-        "+r"(x6), "+r"(x7)
-        : "r"(x4), "r"(x5)
+        "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+        :
         : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16",
           "x17", "memory");
     return ScmReply{uint32_t(x0), uint32_t(x1), uint32_t(x2), uint32_t(x3), x6};
@@ -1097,8 +1099,12 @@ void heartbeatThread(void *, wait_result_t)
  * SMC transport: qcom_scm-smc.c fills x0=CALL_VAL(type, SMC_64, OWNER_SIP,
  * fnid), x1=arginfo, x2..=args; PAS runs as STD_CALL, and x0==1 means
  * QCOM_SCM_INTERRUPTED (retry), as __scm_smc_do_quirk does. */
+static bool zapLoaded;
 bool loadZap()
 {
+    if (zapLoaded) return true; // Successful authentication and its region stay live.
+    if (picasso_pas_acquire()) return false;
+    struct Lease { bool uncertain = false; ~Lease() { picasso_pas_release(uncertain); } } lease;
     /* wf116: vote the crypto engine's NoC path before TZ runs PAS, the way
      * subsys-pil-tz.c's scm_pas_enable_bw() does around every PAS call. */
     rpmhVoteCryptoPath();
@@ -1391,7 +1397,7 @@ bool loadZap()
             read32(gic, 0x120), read32(gic, 0x1a0), read32(gic, 0xc44));
         if (gic.keep) gic.keep->release();
     };
-    auto pasCall = [&dumpGic](uint32_t function, uint32_t arginfo, uint64_t arg0,
+    auto pasCall = [&dumpGic, &lease](uint32_t function, uint32_t arginfo, uint64_t arg0,
         uint64_t arg1, uint64_t arg2, bool maskFirst) {
         uint64_t begin = 0, end = 0;
         uint64_t pmr = 0, daif = 0;
@@ -1423,8 +1429,10 @@ bool loadZap()
                 uint32_t(reply.a6), uint32_t(reply.a6 >> 32), attempt);
             if (attempt == 1)
                 dumpGic();
-            reply = scmSipCall(1u, arginfo, arg0, arg1, arg2, reply.a6);
+            IOSleep(1);
+            reply = scmSipCall(1u, arginfo, arg0, arg1, arg2, 0, reply.a6);
         }
+        if (reply.a0 == 1) lease.uncertain = true;
         return reply;
     };
     /* wf119: dump the TZ log from another core while this thread sits in EL3. */
@@ -1499,6 +1507,16 @@ bool loadZap()
         ok = auth.a0 == 0 && auth.a1 == 0;
     }
 
+    // ADSP can use the same reserved metadata slot next. A failed GPU PIL
+    // transaction must be shut down before that slot can be overwritten.
+    if (!ok && altMap && !lease.uncertain) {
+        const auto stopped = pasCall(kScmSipStd | (kPasSvc << 8) | 6u,
+            1u, kGpuPasId, 0, 0, true);
+        if (stopped.a0 || stopped.a1) lease.uncertain = true;
+        printf("PICASSO_GPU zap: failed transaction shutdown=%x/%x quarantined=%u\n",
+            stopped.a0,stopped.a1,unsigned(lease.uncertain));
+    }
+
     /* wf125: the vendor never returns the relocatable region to the allocator
      * — pil_alloc_region() caches priv->region and only pil_release_region() /
      * pil_free_memory() free it on error or shutdown. PAS_MEM_SETUP hands TZ
@@ -1511,7 +1529,7 @@ bool loadZap()
     uint32_t keepRegion = 1;
     const bool retainRegion = !PE_parse_boot_argn("sheng-gpu-keep-region",
         &keepRegion, static_cast<int>(sizeof keepRegion)) || keepRegion;
-    if (retainRegion) {
+    if (retainRegion || lease.uncertain) {
         printf("PICASSO_GPU zap: region retained phys=%08x span=%x\n",
             uint32_t(regionPhys), uint32_t(regionBytes));
     } else {
@@ -1519,10 +1537,11 @@ bool loadZap()
         regionBuffer->complete();
         regionBuffer->release();
     }
-    if (altMap) altMap->release();
+    if (altMap && !lease.uncertain) altMap->release();
     metadataMap->release();
     metadata->complete();
     metadata->release();
+    zapLoaded = ok;
     printf("PICASSO_GPU zap: loaded=%d\n", int(ok));
     return ok;
 }
@@ -2205,6 +2224,138 @@ bool acquireBuffers()
 }
 
 } // namespace
+
+/* Shared, bounded RPMh transaction wrappers used by ADSP. The GPU's original
+ * crypto vote above predates this interface; new callers always serialize the
+ * physical RSC and use the validated v2 transaction engine. */
+static unsigned rpmhGate, rpmhPoisoned;
+static bool rpmhEnter(unsigned timeoutMs = 100) {
+    for (unsigned i = 0; i < timeoutMs; ++i) {
+        if (__atomic_load_n(&rpmhPoisoned, __ATOMIC_ACQUIRE)) return false;
+        if (!__atomic_exchange_n(&rpmhGate, 1U, __ATOMIC_ACQ_REL)) {
+            if (!__atomic_load_n(&rpmhPoisoned, __ATOMIC_ACQUIRE)) return true;
+            __atomic_store_n(&rpmhGate, 0U, __ATOMIC_RELEASE); return false;
+        }
+        IOSleep(1);
+    }
+    return false;
+}
+static void rpmhLeave() { __atomic_store_n(&rpmhGate, 0U, __ATOMIC_RELEASE); }
+static uint32_t sharedRscRead(void *ctx, uint32_t at) { return read32(*static_cast<Mapping *>(ctx), at); }
+static void sharedRscWrite(void *ctx, uint32_t at, uint32_t v) { write32(*static_cast<Mapping *>(ctx), at, v); }
+static void sharedRscBarrier(void *) { barrier(); }
+static void sharedRscDelay(void *, unsigned us) { IODelay(us); }
+static int sharedRscSend(Mapping &rsc, unsigned tcs, uint32_t address, uint32_t value) {
+    PicassoRscIo io = {&rsc, sharedRscRead, sharedRscWrite, sharedRscBarrier, sharedRscDelay};
+    PicassoRscResult result;
+    int error = picasso_rsc_send(&io, tcs, address, value, &result);
+    if (result.poisoned) __atomic_store_n(&rpmhPoisoned, 1U, __ATOMIC_RELEASE);
+    printf("PICASSO_RPMH tcs=%u address=%x data=%x error=%d irq=%x status=%x command=%x initial_control=%x initial_enable=%x spins=%u poisoned=%u\n",
+        tcs, address, value, error, result.irq, result.status, result.command, result.control, result.enabled, result.spins, result.poisoned);
+    return error;
+}
+
+extern "C" int picasso_rpmh_active_write(uint32_t address, uint32_t value)
+{
+    if (!rpmhEnter()) return -16;
+    Mapping rsc = {};
+    int error = mapPhysical(kAppsRscDrv2Base, kAppsRscBytes, rsc) ? sharedRscSend(rsc, 0, address, value) : -12;
+    if (rsc.keep) rsc.keep->release();
+    rpmhLeave();
+    return error;
+}
+
+extern "C" int picasso_rpmh_adsp_resources(PicassoArcResource rails[3])
+{
+    if (!rails) return -22;
+    Mapping db = {};
+    auto *copy = static_cast<uint8_t *>(IOMalloc(kRpmhCmdDbBytes));
+    int error = -12;
+    if (copy && mapPhysical(kRpmhCmdDbBase, kRpmhCmdDbBytes, db)) {
+        for (unsigned i = 0; i < kRpmhCmdDbBytes; i += 4) {
+            uint32_t w = read32(db, i);
+            for (unsigned j = 0; j < 4; ++j) copy[i + j] = uint8_t(w >> (8 * j));
+        }
+        barrier();
+        error = 0;
+        for (unsigned i = 0; i < kRpmhCmdDbBytes; i += 4)
+            if (picasso_db32(copy + i) != read32(db, i)) { error = -11; break; }
+        printf("PICASSO_ADSP rpmh cmd_db_version=%x stable=%u vote_sent=0\n", picasso_db32(copy), !error);
+        const char *names[] = {"lcx.lvl", "lmx.lvl", "xo.lvl"};
+        for (unsigned i = 0; !error && i < 3; ++i) {
+            error = picasso_arc_lookup(copy, kRpmhCmdDbBytes, names[i], i < 2 ? 384 : UINT32_MAX, &rails[i]);
+            printf("PICASSO_ADSP rpmh resource=%s error=%d address=%x index=%u level=%u vote_sent=0\n",
+                names[i], error, rails[i].address, i < 2 ? rails[i].index : 3, rails[i].level);
+        }
+        for (unsigned i=0; !error && i<2; ++i) {
+            error=picasso_arc_lookup(copy,kRpmhCmdDbBytes,names[i],UINT32_MAX-1,&rails[i]);
+            if(!error && rails[i].level<384)error=-34;
+            printf("PICASSO_ADSP rpmh resource=%s boot_floor=%u index=%u retained=1 error=%d\n",
+                names[i],rails[i].level,rails[i].index,error);
+        }
+        rails[2].index=3;
+        if (!error && (rails[0].address == rails[1].address || rails[0].address == rails[2].address ||
+                       rails[1].address == rails[2].address)) error = -22;
+    }
+    if (db.keep) db.keep->release();
+    if (copy) IOFree(copy, kRpmhCmdDbBytes);
+    printf("PICASSO_ADSP rpmh stage=plan error=%d vote_sent=0 pending=pas-lifecycle\n", error);
+    return error;
+}
+
+extern "C" int picasso_rpmh_adsp_plan(void) {
+    PicassoArcResource rails[3]={};
+    return picasso_rpmh_adsp_resources(rails);
+}
+extern "C" int picasso_rpmh_crypto_ready(void) { return rpmhVoteCryptoPath()==7 ? 0 : -5; }
+
+/* PIL calls and the reserved metadata slot are shared with the GPU ZAP loader. */
+static unsigned pasGate, pasPoisoned;
+extern "C" int picasso_pas_acquire(void) {
+    for (unsigned n = 0; n < 30000; ++n) {
+        if (__atomic_load_n(&pasPoisoned, __ATOMIC_ACQUIRE)) return -115;
+        if (!__atomic_exchange_n(&pasGate, 1U, __ATOMIC_ACQ_REL)) {
+            if (!__atomic_load_n(&pasPoisoned, __ATOMIC_ACQUIRE)) return 0;
+            __atomic_store_n(&pasGate, 0U, __ATOMIC_RELEASE); return -115;
+        }
+        IOSleep(1);
+    }
+    return -16;
+}
+extern "C" void picasso_pas_release(bool uncertain) {
+    if (uncertain) __atomic_store_n(&pasPoisoned, 1U, __ATOMIC_RELEASE);
+    __atomic_store_n(&pasGate, 0U, __ATOMIC_RELEASE);
+}
+static PicassoPasReply adspScm(void *, uint32_t function, uint32_t arginfo,
+    uint64_t pas, uint64_t address, uint64_t bytes, uint64_t session, bool first) {
+    uint64_t pmr = 0, daif = 0;
+    if (first) {
+        __asm__ volatile("mrs %0, icc_pmr_el1" : "=r"(pmr));
+        __asm__ volatile("mrs %0, daif" : "=r"(daif));
+        __asm__ volatile("msr daifset, #2" ::: "memory");
+        __asm__ volatile("msr icc_pmr_el1, %0" :: "r"(UINT64_C(0)) : "memory");
+        __asm__ volatile("isb" ::: "memory");
+    }
+    const auto r = scmSipCall(function, arginfo, pas, address, bytes, 0, session);
+    if (first) {
+        __asm__ volatile("msr icc_pmr_el1, %0" :: "r"(pmr) : "memory");
+        __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
+        __asm__ volatile("isb" ::: "memory");
+    }
+    return {r.a0, r.a1, r.a2, r.a3, r.a6};
+}
+static void adspScmDelay(void *, unsigned ms) { IOSleep(ms); }
+extern "C" int picasso_pas_adsp(unsigned command, uint64_t address, uint64_t bytes) {
+    if (!__atomic_load_n(&pasGate, __ATOMIC_ACQUIRE) || __atomic_load_n(&pasPoisoned, __ATOMIC_ACQUIRE)) return -115;
+    PicassoPasIo io = {nullptr, adspScm, adspScmDelay}; PicassoPasReply reply = {};
+    printf("PICASSO_ADSP pas stage=call command=%u address=%llx bytes=%llx\n",
+        command,(unsigned long long)address,(unsigned long long)bytes);
+    int error = picasso_pas_execute(&io, command, address, bytes, &reply);
+    printf("PICASSO_ADSP pas command=%u error=%d a0=%x a1=%x session=%llx\n",
+        command, error, reply.a0, reply.a1, (unsigned long long)reply.a6);
+    if (error == -115) __atomic_store_n(&pasPoisoned, 1U, __ATOMIC_RELEASE);
+    return error;
+}
 
 extern "C" int native_adreno620_cp_start(void)
 {
