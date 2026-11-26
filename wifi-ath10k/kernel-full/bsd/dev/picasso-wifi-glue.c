@@ -354,12 +354,10 @@ hakios_cell_attach(void)
 	printf("LX: cellular attach skipped on picasso (WiFi-only)\n");
 }
 
-/* raphael's GICv3 driver lives in its patched XNU, not in the stock picasso
- * kernel. Instead of dead stubs (which leave ath10k with no CE completions),
- * emulate the SPI line with a 1 ms polling thread: the handler raphael gives
- * us is lx_irq_arrived(), which only has to set a pending bit and wake the
- * existing lx_irq_runs thread. This keeps the whole LinuxKPI IRQ path intact
- * without touching picasso's live interrupt controller. */
+/* The CE inputs are level interrupts. Poll GICD_ISPENDR, not the WCN
+ * aperture: a periodic tick alone is not permission to read a sleeping CE. */
+extern bool armcpu_spi_pending(uint32_t intid);
+extern bool hakios_wifi_icnss_ready(void);
 #define GIC_POLL_SLOTS 64
 struct gic_poll_slot {
 	uint32_t intid;
@@ -372,17 +370,24 @@ static struct gic_poll_slot gic_poll_slots[GIC_POLL_SLOTS];
 static thread_t gic_poll_thread;
 
 static void
+gic_poll_once(void)
+{
+	if (!hakios_wifi_icnss_ready()) return;
+	for (unsigned i = 0; i < GIC_POLL_SLOTS; i++) {
+		struct gic_poll_slot *slot = &gic_poll_slots[i];
+
+		if (slot->enabled && slot->handler != NULL && armcpu_spi_pending(slot->intid)) {
+			slot->count++;
+			slot->handler(slot->context, slot->intid);
+		}
+	}
+}
+
+static void
 gic_poll_runs(__unused void *argument, __unused wait_result_t result)
 {
 	for (;;) {
-		for (unsigned i = 0; i < GIC_POLL_SLOTS; i++) {
-			struct gic_poll_slot *slot = &gic_poll_slots[i];
-
-			if (slot->enabled && slot->handler != NULL) {
-				slot->count++;
-				slot->handler(slot->context, slot->intid);
-			}
-		}
+		gic_poll_once();
 		delay_for_interval(1000, NSEC_PER_USEC);
 	}
 }
@@ -418,7 +423,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 	slot->handler = handler;
 	slot->context = context;
 	slot->count = 0;
-	slot->enabled = true;
+	slot->enabled = false;  /* request_irq uses IRQF_NO_AUTOEN */
 	if (gic_poll_thread == THREAD_NULL) {
 		if (kernel_thread_start(gic_poll_runs, NULL, &gic_poll_thread) != KERN_SUCCESS) {
 			gic_poll_thread = THREAD_NULL;
@@ -427,7 +432,7 @@ gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint
 		thread_set_thread_name(gic_poll_thread, "wifi-gic-poll");
 		thread_deallocate(gic_poll_thread);
 	}
-	printf("LX: GIC SPI %u attached to 1 ms poller\n", intid);
+	printf("LX: GIC SPI %u attached to pending-bit poller\n", intid);
 	return KERN_SUCCESS;
 }
 

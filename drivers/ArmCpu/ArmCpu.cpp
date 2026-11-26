@@ -933,3 +933,11 @@ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
   }
   return 0;
 }
+
+// A masked level SPI can still be sampled at the distributor. Polling a
+// peripheral's own register to ask if it is awake is not safe on WCN3990.
+extern "C" bool armcpu_spi_pending (uint32_t intid)
+{
+  if (gDist == 0 || armcpu_gic_ready == 0 || intid < 32 || intid >= 1020) { return false; }
+  return (read32 (gDist, 0x200 + 4 * (intid / 32)) & (1U << (intid % 32))) != 0;
+}
