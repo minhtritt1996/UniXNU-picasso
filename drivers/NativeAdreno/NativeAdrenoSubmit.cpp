@@ -25,6 +25,8 @@ extern "C" {volatile uint32_t native_adreno_wc_audit[6];}
 /* Fence waits: [0] calls, [1] timeouts, [2] the fence of the last timed-out wait, [3] the fence value the GPU had written then, [4] the newest fence handed out,
  * [5] the newest completed, [6] waits for a fence no job holds (observeFence path), [7] the last fence refused as never submitted. */
 extern "C" {volatile uint32_t native_adreno_fence_wait[8];}
+/* Time spent in submission stages: [0] write-combine re-assertion, [1] publishMapped, [2] useVm. */
+extern "C" {volatile uint64_t native_adreno_submit_stage[4];}
 /* The CP's state once a fence stopped advancing (NativeAdrenoRing::stallState): [0] the fence, [1] the timed-out waits of it so far, then
  * the ring's words. Taken at the 10th and again at the 1000th timed-out wait of the fence that is the next to complete. native_adreno_stall_mem
  * holds, from the same moment, the SMMU context's FSR, FAR (lo, hi) and FSYNR0, then for the BR IB1, the BV IB1 and the BV IB2 17 words: the
@@ -479,7 +481,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         /* int-100: the dirty IB page was back at XNU's default (cacheable) attribute. Write-combine every such page again first; the
          * pmap writes its lines back on the way, so the audit below should then find none. */
         uint32_t reset=0;
+        const uint64_t reassertStart=mach_absolute_time();
         IOReturn audited=vm_->reassertWriteCombined(&reset);
+        native_adreno_submit_stage[0]+=mach_absolute_time()-reassertStart;
         native_adreno_wc_audit[5]=native_adreno_wc_audit[5]+reset;
         uint32_t lines=0,dirty=0,stale=0;size_t budget=SubmitAuditBytes;
         /* The re-assertion above is the correction and runs every time; the audit only detects. It found no dirty line in int-141's
@@ -509,7 +513,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     static uint32_t coherence_turn;
     const bool sample=!(coherence_turn++&63);
     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
+    const uint64_t publishStart=mach_absolute_time();
     IOReturn status=vm_->publishMapped();
+    native_adreno_submit_stage[1]+=mach_absolute_time()-publishStart;
     if(!status && sample) {
         (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
         native_adreno_coherence[0]=native_adreno_coherence[0]+1;
@@ -539,7 +545,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         for(unsigned i=0;i<28;++i)native_adreno_ib_log[slot][4+i]=head[i];
         native_adreno_ib_log_count=native_adreno_ib_log_count+1;
     }
+    const uint64_t useStart=mach_absolute_time();
     status=useVm(vm,clock);
+    native_adreno_submit_stage[2]+=mach_absolute_time()-useStart;
     if(status) {
         for(size_t i=0;i<handle_count;++i) {vm_->retireJobAfterCompletion(handles[i]);++stats_.references_retired;}
         return status;
