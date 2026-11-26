@@ -60,3 +60,27 @@ The direct-scanout latch mechanism (NativeLegacyDisplay completeLatch/latchTick)
 5. Pass criteria: no PICASSO_SURF BadArgument failures; no >100ms flip gaps during steady interaction after boot settles; dasd/aggregated absent or negligible in ps samples; frame period median ~8.3ms during continuous scroll
 6. Hog permanence: launchctl disable proves causality but is runtime-only; the release needs either a fresh data seed (offline_disabled_jobs now includes com.apple.aggregated in board.toml) or a payload-side policy db patch
 7. Hand to user for real-world confirmation with fastboot boot (never flash)
+
+## 2026-11-26 — ROOT CAUSE OF LONG STALLS IDENTIFIED: GPU completion interrupt never wired
+
+### The evidence chain (W18b data + mainline static analysis)
+
+1. **W18b final hardware proof of scanout**: INTF frame counter measured 120 frames in 1.001s = 119.877 Hz on two boots. Scanout question closed forever: panel scans at 120 Hz.
+2. **Hog hypothesis disproved as root cause**: hog-free measurement (jobs2) was WORSE — 679 stall lines, median frame 96.7ms, worst 517ms. dasd/aggregated/CalendarWidget are real but minor; they are not the main stall source.
+3. **GPU health established**: dcvs telemetry shows ack_mhz=625 (near-max clock), cp_cycles_per_us=625, busy_permille=16-21 (GPU 98% idle). Neither frequency nor compute is the problem.
+4. **The anomaly**: ~42% of GPU jobs exceed 8ms wall time (median 33-100ms) for tiny 16KB command buffers that the CP executes in microseconds. The pipeline is WAITING, not computing.
+5. **Structural cause found in source**: `native_adreno_gpu_interrupt()` (NativeAdrenoPublish.cpp) — the designed completion-interrupt entry point — is never called anywhere in drivers/ or patches/. The picasso board never registers the kgsl IRQ. Therefore `g.interrupts` never becomes true, and the fence-wait path never activates its wake-by-interrupt branch (`wake = timeout_us && g.interrupts && ...` always false).
+6. **Consequences**: (a) fence waiters cannot sleep-until-interrupt; with `clock.idle=nullptr` (Adreno620Cp.cpp) each wait ioctl returns after a single poll, forcing userspace retry loops with uncontrolled backoff; (b) retirement is only swept on the next submission or at the hangcheck pass, whose period is ~500ms (`second = polls/2` ⇒ 2 Hz) — exactly the uniform ~505ms stall quantization measured in jobs2 (worst_ms=[517,505,505,505,505...]).
+7. **Bistability explained**: dense submission flow self-sweeps retirements and sustains good cadence (the mysterious good runs with 8.5ms median); any pause degrades the pipeline to the 500ms timescale. Run-to-run variance was never kernel differences — it is two equilibria of the same feedback loop. All earlier A/B confounds (boost validation, padding experiments) must be re-evaluated after this fix.
+
+### The fix plan (dispatched to worker as W18c)
+
+- Step 1 (cheap validation): shorten the hangcheck/periodic-pass cadence from ~500ms to ~2ms; if theory correct, long stalls collapse even before the interrupt work.
+- Step 2 (real fix): register IOInterruptEventSource for the kgsl-3d0 IRQ in the picasso board bring-up (pattern in drivers/ArmCpu/ArmCpu.cpp); handler reads+clears RBBM_INT_0_STATUS and calls native_adreno_gpu_interrupt(status); enable CP_CACHE_FLUSH_TS (bit 20) and CP_SW (bit 8) in the RBBM interrupt mask at init, per downstream msm a6xx reference.
+- Step 3 (methodology): because of bistability, every measurement now requires ≥3 separate windows per boot reported individually, never averaged.
+- Validation counters: native_adreno_fence_wake[0]/[1] must count interrupts; waiters woken via [3] not [6]; jobtime distribution collapses below 8ms; frame cadence ~8.3ms sustained across windows.
+
+### Status of other threads
+- fastcreate selector-6: diagnosed (input ABI understood, output expansion correct in design) but padding experiments were confounded by the fence-latency bistability; re-evaluate after the interrupt fix.
+- Hog permanence: still needed for final release quality (launchctl absent in rootfs; offline policy/seed regeneration path), but no longer blocking the 120 Hz goal.
+- Minor: cosmetic diff-artifact `+` at NativeAdrenoDvfs.h line 48 — compiles correctly by accident (unary plus), clean up when touching the file.
