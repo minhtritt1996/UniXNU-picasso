@@ -143,3 +143,11 @@ Decisive re-examination of the w22 run: ZERO of the six >200ms DPU_STALL gaps ha
 Real residual: first-frame/compositor-start latency 0.2-1.0s after input, including ~300ms with the finger demonstrably moving. Negative evidence comprehensive: not GPU/fences (0-2us), not fastcreate, not cpufreq, not CPU starvation, not surface allocation. The delay is BEFORE framebuffer submission entirely.
 
 Key hypothesis under test (W24): harness artifact via input injection pacing. Synthetic swipes inject one report per ~72ms (5x slower than real) — apparent finger velocity too low to trigger immediate interactive-tracking gesture recognition; slow ambiguous gestures legitimately defer compositing until they resolve, matching the exact observed pattern "no production while moving, production after lift". Mission: pace injected reports at realistic ~15ms inside the kernel, re-measure. If latency collapses, the product is done; if not, measure backboardd compositor-thread wait channels.
+
+## 2026-11-26/27 — W24: input-pacing harness fixed; residual latency is REAL
+
+Decisive negative result: kernel-side input pacing now delivers ~17ms/report (realistic velocity, was ~72ms), yet the first-frame latency distribution is statistically unchanged (619/76.6/397/50.4/186.8/54.5 ms vs unpatched 547.9/78.6/396.7/44.5/184.8/55.6 ms). The 300ms+ active-motion no-frame behavior is REAL compositor/input-pipeline latency, not a measurement artifact. The distribution is bimodal: ~50-76ms vs ~186-619ms.
+
+Also validated in passing: Darwin-archive wifi repair flow works (llvm-ar --format=darwin is mandatory — GNU ar archives are silently ignored by Apple ld64, causing undefined-symbol link failures); canonical docker build path restored and documented in repo AGENTS.md.
+
+W25 dispatched: (1) cold-vs-warm repetition test — if repeated gestures to same content collapse toward 50ms, latency is content cold-start (decode/rasterize/surface warm-up) not structural pipeline stall; (2) backboardd thread-state attribution during the latency window.
