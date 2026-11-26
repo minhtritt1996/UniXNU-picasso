@@ -38,22 +38,12 @@
 #include <sys/kern_event.h>
 #include <sys/kernel.h>
 #include <sys/proc.h>
+#include <sys/hakios.apple80211.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.net.h>
 #include <sys/hakios.sta.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
-
-#define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
-#define SIOCGA80211             0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
-
-struct apple80211req {
-	char req_if_name[16];
-	int32_t req_type;
-	int32_t req_val;
-	uint32_t req_len;
-	user_addr_t req_data __attribute__((aligned(8)));
-};
 
 /* (as far as they have come by: the names help reading the log) */
 static const char *
@@ -72,8 +62,9 @@ type_name(int32_t type)
 		{ 44, "HARDWARE_VERSION" }, { 46, "RSN_IE" }, { 47, "BACKGROUND_SCAN" }, { 48, "AP_IE_LIST" }, { 49, "STATS" },
 		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
-		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
-		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		{ 70, "WOW_ENABLED" }, { 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" },
+		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" },
+		{ 103, "CURRENT_NETWORK" }, { 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -83,114 +74,6 @@ type_name(int32_t type)
 	}
 	return "?";
 }
-
-/* ---- the layouts ------------------------------------------------------------------------------------------ */
-
-#define CHANNEL_20MHZ           0x2u
-#define CHANNEL_2GHZ            0x8u
-#define CHANNEL_5GHZ            0x10u
-#define CHANNEL_ACTIVE          0x80u           /* the radio may send there */
-#define CHANNEL_DFS             0x100u
-
-struct apple80211_channel {
-	uint32_t version, channel, flags;
-};
-
-/* SUPPORTED_CHANNELS (27) and HW_SUPPORTED_CHANNELS (254): 4824 bytes */
-struct apple80211_channels {
-	uint32_t version, count;
-	struct apple80211_channel channels[401];
-	uint32_t unused;
-};
-
-/* CHANNELS_INFO (207): 10016 bytes; of each channel a byte in each of several rows, and a word of flags */
-struct apple80211_channels_info {
-	uint8_t unknown_0[12];
-	uint16_t count;
-	uint8_t unknown_1[800];
-	uint8_t number[400], indoor[400], dfs[400], passive[400], wide_40[400], wide_80[400];
-	uint8_t unknown_2[1602];
-	uint32_t flags[400];
-	uint8_t unknown_3[3600];
-} __attribute__((packed));
-
-/* SCAN_REQ (10): 5456 bytes */
-struct apple80211_scan_request {
-	uint32_t version, bss_type;
-	uint8_t bssid[6], unused_0[2];
-	uint32_t ssid_length;
-	uint8_t ssid[32];
-	uint32_t scan_type;                     /* 1: asking, 2: listening only */
-	uint32_t phy_mode;
-	uint16_t dwell_ms, unused_1;
-	uint32_t rest_ms;
-	uint32_t channel_count;
-	struct apple80211_channel channels[400];
-	uint64_t flags;
-	uint32_t unused_2;
-	uint32_t name_count;                    /* networks asked for by name, each in 56 bytes */
-	uint8_t names[10][56];
-	uint32_t short_ssid, unused_3;
-};
-
-/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes */
-struct apple80211_scan_result {
-	uint32_t version;
-	struct apple80211_channel channel;
-	uint16_t noise_known;
-	int16_t noise, snr, rssi;
-	uint16_t beacon_interval, capability;
-	uint8_t bssid[6];
-	uint8_t rate_count, unused_0;
-	uint32_t rates[15];                     /* Mbit/s */
-	uint8_t ssid_length, ssid[32], unused_1[3];
-	uint32_t age_ms;
-	uint8_t flags, unused_2;
-	uint16_t elements_length;               /* comes in as the room there is */
-	uint8_t elements[1024];
-};
-
-/* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
-struct apple80211_assoc {
-	uint32_t version;
-	uint16_t mode, auth_lower, auth_upper, unused_0;
-	uint32_t ssid_length;
-	uint8_t ssid[32];
-	uint8_t bssid[6], unused_1[2];
-	uint32_t key_version, key_length, key_cipher;   /* cipher 10: a passphrase as typed; 6: the key (from 64 hex digits) */
-	uint16_t key_flags, key_index;
-	uint8_t key[64];
-	uint8_t rest[0x250 - 0x88];
-};
-
-#define CIPHER_PMK              6
-#define CIPHER_PASSPHRASE       10
-#define AUTH_WPA3_SAE           0x1000u
-
-/* the link event's data (at least 32 bytes, or the framework drops the event) */
-struct apple80211_link_changed {
-	uint8_t down, unused_0[3];
-	int32_t rssi;
-	uint16_t snr, noise;
-	uint8_t unused_1[4];
-	uint8_t involuntary, unused_2[3];
-	uint32_t reason, subreason;
-	uint8_t unused_3[4];
-};
-
-_Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
-    "the association request as iOS 16.5 has it");
-_Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
-    "the link event as iOS 16.5 reads it");
-_Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as iOS 16.5 has it");
-_Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(struct apple80211_channels_info, number) == 0x32e &&
-    offsetof(struct apple80211_channels_info, flags) == 0x12d0, "the channels' description as iOS 16.5 has it");
-_Static_assert(sizeof(struct apple80211_scan_request) == 5456 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
-    offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318,
-    "the scan request as iOS 16.5 has it");
-_Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
-    offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c,
-    "a scan's result as iOS 16.5 has it");
 
 /* Apple80211's events (APPLE80211_M_...) */
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
@@ -202,34 +85,6 @@ static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
 static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
-
-/* ---- channels ---------------------------------------------------------------------------------------- */
-
-static unsigned
-channel_number(unsigned frequency)
-{
-	return frequency == 2484 ? 14 : frequency < 4000 ? (frequency - 2407) / 5 : (frequency - 5000) / 5;
-}
-
-static unsigned
-channel_frequency(const struct apple80211_channel *channel)
-{
-	bool low = channel->flags & CHANNEL_2GHZ ? true : channel->flags & CHANNEL_5GHZ ? false : channel->channel <= 14;
-
-	if (channel->channel == 0 || channel->channel > 196 || (channel->flags & 0x2000)) {     /* (0x2000: 6 GHz) */
-		return 0;
-	}
-	return low ? (channel->channel == 14 ? 2484 : 2407 + 5 * channel->channel) : 5000 + 5 * channel->channel;
-}
-
-static void
-channel_fill(struct apple80211_channel *channel, unsigned frequency, unsigned flags)
-{
-	channel->version = 1;
-	channel->channel = channel_number(frequency);
-	channel->flags = CHANNEL_20MHZ | (frequency < 4000 ? CHANNEL_2GHZ : CHANNEL_5GHZ) | (flags & HAKIOS_STA_CHANNEL_PASSIVE ?
-	    0 : CHANNEL_ACTIVE) | (flags & HAKIOS_STA_CHANNEL_RADAR ? CHANNEL_DFS : 0);
-}
 
 /* ---- what the caller is given back ------------------------------------------------------------------- */
 
@@ -258,7 +113,7 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	}
 	bzero(result, sizeof(*result));
 	result->version = 1;
-	channel_fill(&result->channel, bss->frequency, 0);
+	apple80211_channel_fill(&result->channel, bss->frequency, 0);
 	result->rssi = bss->rssi;
 	result->beacon_interval = bss->beacon_interval;
 	result->capability = bss->capability;
@@ -343,7 +198,7 @@ get(struct apple80211req *request)
 		answer->version = 1;
 		answer->count = count;
 		for (unsigned i = 0; i < count; i++) {
-			channel_fill(&answer->channels[i], channels[i].frequency, channels[i].flags);
+			apple80211_channel_fill(&answer->channels[i], channels[i].frequency, channels[i].flags);
 		}
 		error = give(request, answer, sizeof(*answer));
 		kfree_data(answer, sizeof(*answer));
@@ -361,7 +216,7 @@ get(struct apple80211req *request)
 		for (unsigned i = 0; i < count; i++) {
 			struct apple80211_channel channel;
 
-			channel_fill(&channel, channels[i].frequency, channels[i].flags);
+			apple80211_channel_fill(&channel, channels[i].frequency, channels[i].flags);
 			answer->number[i] = (uint8_t)channel.channel;
 			answer->dfs[i] = (channels[i].flags & HAKIOS_STA_CHANNEL_RADAR) != 0;
 			answer->passive[i] = (channels[i].flags & HAKIOS_STA_CHANNEL_PASSIVE) != 0;
@@ -370,6 +225,16 @@ get(struct apple80211req *request)
 		error = give(request, answer, sizeof(*answer));
 		kfree_data(answer, sizeof(*answer));
 		return error;
+	}
+	case 106: {                             /* RSSI_BOUNDS: {version, min, max, threshold} */
+		/* Without this wifid keeps RSSI_THRESHOLD at 0 and calls every
+		 * network "Below minimum RSSI threshold", so nothing auto-joins
+		 * and the status bar shows zero bars (CoachZ hardware result).
+		 * Exact values from CoachzWifiNet.cpp kRssiBounds. */
+		struct apple80211_rssi_bounds answer = { .version = 1, .min = (uint32_t)-95,
+		    .max = (uint32_t)-40, .threshold = (uint32_t)-85 };
+
+		return give(request, &answer, sizeof(answer));
 	}
 	case 21:                                /* how the last join went (0: not over yet) */
 		lck_mtx_lock(&apple80211_lock);
@@ -425,7 +290,7 @@ get(struct apple80211req *request)
 		if (state->phase != HAKIOS_STA_JOINED) {
 			error = ENXIO;
 		} else {
-			channel_fill(&answer.channel, state->bss.frequency, 0);
+			apple80211_channel_fill(&answer.channel, state->bss.frequency, 0);
 			error = give(request, &answer, sizeof(answer));
 		}
 		break;
@@ -451,6 +316,32 @@ get(struct apple80211req *request)
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
+	case 70:                                /* WOW_ENABLED: no suspend path */
+	case 96: {                              /* VIRTUAL_IF_ROLE / WOW_ENABLED */
+		/* pong-wifi/PongWifiNet.cpp:288 answer_value(): a get with no
+		 * buffer takes the value in req_val, one with a buffer gets
+		 * {version, value}.  en0 is a physical infrastructure station,
+		 * not P2P/AWDL: role 0, no WoW. */
+		uint32_t answer[2] = { 1, 0 };
+
+		if (request->req_len == 0 || request->req_data == USER_ADDR_NULL) {
+			request->req_val = 0;
+			error = 0;
+		} else {
+			error = give(request, &answer, sizeof(answer));
+		}
+		break;
+	}
+	case 97:                                /* VIRTUAL_IF_PARENT: none */
+		/* pong-wifi/PongWifiNet.cpp:401 answer_bytes(..., 0): no virtual
+		 * parent, so the reply carries zero bytes. */
+		if (request->req_data == USER_ADDR_NULL) {
+			error = EINVAL;
+		} else {
+			request->req_len = 0;
+			error = 0;
+		}
+		break;
 	default:
 		error = EOPNOTSUPP;
 		break;
@@ -469,15 +360,19 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	unsigned unknown = 0;
 	int error;
 
-	if (request->req_len != sizeof(*asked)) {
+	/* Everything read below ends at `names`; a request longer than the pinned 16.5 layout
+	 * (iOS 16.7 may carry more) is copied only as far as the layout goes, a shorter one --
+	 * never seen -- leaves the tail zeroed. */
+	if (request->req_len < offsetof(struct apple80211_scan_request, names)) {
 		return EINVAL;
 	}
 	if (!hakios_sta_present()) {
 		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
+	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
+	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked,
+	    request->req_len < sizeof(*asked) ? request->req_len : sizeof(*asked))) != 0) {
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
@@ -489,7 +384,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	what->dwell_ms = asked->dwell_ms;
 	/* (more channels than there is room to name: every channel) */
 	for (unsigned i = 0; i < asked->channel_count && i < 400 && asked->channel_count <= 64; i++) {
-		unsigned frequency = channel_frequency(&asked->channels[i]);
+		unsigned frequency = apple80211_channel_frequency(&asked->channels[i]);
 
 		if (frequency != 0) {
 			what->frequencies[what->frequency_count++] = (uint16_t)frequency;
