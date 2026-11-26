@@ -296,7 +296,9 @@ kernel_args = [
   "picasso-data-replace-20g=1",
   "picasso-persist-records=1",
   # Software refresh notifications only; panel timing remains firmware-owned.
-  "sheng-vsync=60",
+  "sheng-gpu-gl=1",
+  "glhooks=1",
+  "glwait=0",
   # Virtual input: after HID and two frames are ready, wake at 5 s and swipe at 8 s.
   # Repeat at 60 s intervals, up to eight attempts; failure releases the contact.
   "offline-hid-input=1",

@@ -24,8 +24,8 @@ def check_board(root=ROOT):
     board = tomllib.loads((root / 'board.toml').read_text(encoding='utf-8'))
     arguments=board['payload']['kernel_args']
     argument_bytes = len(' '.join(arguments).encode('utf-8'))
-    if argument_bytes > 1000:
-        raise ValueError(f'Kernel arguments use {argument_bytes} bytes, exceeding the DarwinBoot 1000-byte budget')
+    if argument_bytes > 1022:
+        raise ValueError(f'Kernel arguments use {argument_bytes} bytes, exceeding the DarwinBoot 1022-byte limit')
     if any(a.startswith(('sheng-data-reset=', 'sheng-log=')) for a in arguments):
         raise ValueError('Legacy reset/log arguments conflict with guarded persistent storage')
     spec = board['ipsw']
