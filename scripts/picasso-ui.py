@@ -185,6 +185,7 @@ class PicassoUI:
         self.pending = b''
         self.line_count = 0
         self.collected = []
+        self.last_shot_source = None
 
     def close(self):
         if self.fd is not None:
@@ -321,7 +322,9 @@ class PicassoUI:
         missing = shot_missing(state)
         if missing:
             raise UIError(f'frame still missing {len(missing)} chunks after re-requests')
-        return assemble_shot(state)
+        result = assemble_shot(state)
+        self.last_shot_source = state.get('source')
+        return result
 
     def shot(self, output, scale=3, timeout=30):
         # A direct-scanout capture can legitimately lose the race with a
@@ -489,7 +492,7 @@ def main(argv=None):
         with PicassoUI(args.port) as ui:
             if args.cmd == 'shot':
                 w, h, size = ui.shot(args.output, args.scale, args.timeout)
-                print(f'saved {args.output} {w}x{h} rgb565le {size} bytes')
+                print(f'saved {args.output} {w}x{h} rgb565le {size} bytes{("; " + ui.last_shot_source) if ui.last_shot_source else ""}')
             elif args.cmd == 'tap':
                 ui.tap(args.x, args.y, args.hold_ms)
                 print(f'tap accepted {args.x},{args.y}')
