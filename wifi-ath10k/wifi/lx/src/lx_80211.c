@@ -34,6 +34,7 @@
 
 #include <lx_os.h>
 #include "lx.h"
+#include "lx_station_gate.h"
 
 /* The suite TKIP is named by, in case the kernel headers of the build do not carry it. */
 #ifndef WLAN_CIPHER_SUITE_TKIP
@@ -87,6 +88,7 @@ struct lx_radio {
 	bool kept;				/* the channels' flags and powers as the driver set them have been put by */
 	int applying;				/* a regulatory domain is being applied to the channels right now */
 	struct workqueue_struct *work;		/* for what the driver has "the stack" run for it */
+	struct lx_station_gate gate;
 	struct linuxkpi_ieee80211_regdomain *regd;
 	struct ieee80211_vif *vif;		/* the one interface, while it is up */
 	void *vif_memory;
@@ -835,7 +837,10 @@ static void
 ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
 {
 	if (skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
-		handshake_message(radio, skb->data, skb->len);
+		if (station_use(&radio->gate)) {
+			handshake_message(radio, skb->data, skb->len);
+			station_done(&radio->gate);
+		}
 	} else if (radio->joined && skb->len >= 14) {
 		*(skb->data[0] & 1 ? &radio->received_group : &radio->received) += 1;
 		lx_os_net_input(skb->data, skb->len);
@@ -941,7 +946,10 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 		heard(radio, skb->data, skb->len, status->freq, status->signal);
 	} else if (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x00) {
 		radio->others++;
-		management_received(radio, skb->data, skb->len, skb);
+		if (station_use(&radio->gate)) {
+			management_received(radio, skb->data, skb->len, skb);
+			station_done(&radio->gate);
+		}
 	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
 		ethernet_received(radio, skb);
 	} else {
@@ -1008,6 +1016,7 @@ station_down(struct lx_radio *radio)
 {
 	struct ieee80211_hw *hw = &radio->hw;
 
+	station_close(&radio->gate);
 	mutex_lock(&hw->wiphy->mtx);
 	if (radio->vif != NULL) {
 		radio->ops->remove_interface(hw, radio->vif);
@@ -1020,6 +1029,7 @@ station_down(struct lx_radio *radio)
 	mutex_unlock(&hw->wiphy->mtx);
 	kfree(radio->vif_memory);
 	radio->vif_memory = NULL;
+	station_open(&radio->gate);
 	printf("lx: the interface is removed and the radio stopped\n");
 }
 
@@ -1593,6 +1603,7 @@ station_leave(struct lx_radio *radio)
 	struct ieee80211_vif *vif = radio->vif;
 	int state = radio->reached;
 
+	station_close(&radio->gate);
 	if (radio->joined) {
 		radio->joined = false;
 		lx_os_net_link(0);
@@ -1642,6 +1653,7 @@ station_leave(struct lx_radio *radio)
 	radio->sta_memory = radio->sta = NULL;
 	radio->reached = IEEE80211_STA_NOTEXIST;
 	radio->sae = radio->h2e = false;
+	station_open(&radio->gate);
 }
 
 /*
@@ -1852,8 +1864,6 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	ret = station_state(radio, IEEE80211_STA_NOTEXIST, IEEE80211_STA_NONE);
 	printf("lx: the access point is made known to the driver: %d\n", ret);
 	if (ret != 0) {
-		kfree(radio->sta_memory);
-		radio->sta_memory = radio->sta = NULL;
 		error = -ret;
 		goto out;
 	}
@@ -2047,11 +2057,15 @@ int
 lx_station_send(const unsigned char *frame, unsigned long length)
 {
 	struct lx_radio *radio = the_radio;
+	int error = ENETDOWN;
 
-	if (radio == NULL || !radio->joined) {
-		return (ENETDOWN);
+	if (radio != NULL && station_use(&radio->gate)) {
+		if (radio->joined) {
+			error = ethernet_send(radio, frame, (unsigned)length) ? 0 : ENOBUFS;
+		}
+		station_done(&radio->gate);
 	}
-	return (ethernet_send(radio, frame, (unsigned)length) ? 0 : ENOBUFS);
+	return (error);
 }
 
 /* ---- the station boundary: what the kernel asks through sys/hakios.sta.h --------------------------------- */
@@ -2165,7 +2179,15 @@ boundary_state(struct hakios_sta_state *state)
 	struct lx_radio *radio = the_radio;
 
 	bzero(state, sizeof(*state));
-	if (radio == NULL || radio->vif == NULL) {
+	if (radio == NULL) {
+		return;
+	}
+	if (!station_use(&radio->gate)) {
+		state->phase = radio->joining ? HAKIOS_STA_JOINING : HAKIOS_STA_IDLE;
+		return;
+	}
+	if (radio->vif == NULL) {
+		station_done(&radio->gate);
 		return;
 	}
 	lx_os_lock();
@@ -2185,6 +2207,7 @@ boundary_state(struct hakios_sta_state *state)
 		memcpy(state->bss.elements, radio->target.elements, radio->target.elements_length);
 	}
 	lx_os_unlock();
+	station_done(&radio->gate);
 }
 
 static unsigned

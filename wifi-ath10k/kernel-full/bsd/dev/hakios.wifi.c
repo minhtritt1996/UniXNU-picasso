@@ -5848,6 +5848,7 @@ rejoin_runs(__unused void *parameter, __unused wait_result_t result)
 			kfree_data(state, sizeof(*state));
 		}
 	}
+	memset_s(&rejoin_network, sizeof(rejoin_network), 0, sizeof(rejoin_network));
 	tell("wifi: the rejoin test is over\n");
 	thread_terminate(current_thread());
 }
@@ -5864,6 +5865,7 @@ join_given(uint64_t began)
 	unsigned name_length = sizeof(what.ssid), passphrase_length = sizeof(what.passphrase);
 	uint64_t size = 0;
 	uint32_t given = 1;
+	bool rejoin_started = false;
 	int error;
 
 	/* The network may come from the small image's file or, when there is none, from the
@@ -5882,23 +5884,29 @@ join_given(uint64_t began)
 	what.ssid_length = (uint8_t)name_length;
 	what.passphrase_length = (uint8_t)passphrase_length;
 	what.security = HAKIOS_STA_WPA2_PSK;
-	rejoin_network = what;
+	rejoin_cycles = hakios_wifi_option("wifi_rejoin");
+	if (rejoin_cycles != 0) {
+		rejoin_network = what;
+	}
 	error = hakios_sta_ask_join_standing(&what);
-	bzero(&what, sizeof(what));
+	memset_s(&what, sizeof(what), 0, sizeof(what));
 	for (unsigned waited = 0; error == 0 && hakios_sta_busy() && waited < 300; waited++) {
 		sleep_ms(100);
 	}
 	if ((state = kalloc_data(sizeof(*state), Z_WAITOK)) == NULL) {
+		memset_s(&rejoin_network, sizeof(rejoin_network), 0, sizeof(rejoin_network));
 		return;
 	}
 	hakios_sta_state(state);
 	if (state->phase == HAKIOS_STA_JOINED) {
 		tell("wifi: THE NETWORK OF THE FILE IS JOINED, %llu.%llu s after the kernel began on the radio\n", (now_us() - began) /
 		    1000000, (now_us() - began) / 100000 % 10);
-		if ((rejoin_cycles = hakios_wifi_option("wifi_rejoin")) != 0) {
+		if (rejoin_cycles != 0) {
 			thread_t thread;
 
 			if (kernel_thread_start(rejoin_runs, NULL, &thread) == KERN_SUCCESS) {
+				rejoin_started = true;
+				thread_deallocate(thread);
 				tell("wifi: wifi_rejoin=%u: the leave-and-join test begins once the system runs\n", rejoin_cycles);
 			} else {
 				tell("wifi: wifi_rejoin=%u: no thread for the test\n", rejoin_cycles);
@@ -5908,6 +5916,9 @@ join_given(uint64_t began)
 		tell("wifi: THE NETWORK OF THE FILE IS NOT JOINED (%d, %d): the radio waits to be asked. The last of what was said:\n",
 		    error, state->last_error);
 		say_kept();
+	}
+	if (!rejoin_started && rejoin_cycles != 0) {
+		memset_s(&rejoin_network, sizeof(rejoin_network), 0, sizeof(rejoin_network));
 	}
 	kfree_data(state, sizeof(*state));
 }
