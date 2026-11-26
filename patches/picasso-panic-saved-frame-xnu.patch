@@ -1,0 +1,82 @@
+--- a/bsd/dev/picasso_usb.c
++++ b/bsd/dev/picasso_usb.c
+@@ -91,6 +91,7 @@
+ void picasso_usb_log_write(const char *data, uint32_t length);
+ void picasso_usb_console_start(void);
+ void picasso_usb_panic_begin(void);
++void picasso_usb_panic_serror(uint64_t pc, uint64_t lr, uint32_t esr, uint64_t far);
+ void picasso_usb_panic_putc(char c);
+ void picasso_usb_panic_write(const char *text, int size);
+ void picasso_usb_panic_flush(void);
+@@ -2782,12 +2783,18 @@
+  * not spend a bulk transfer on "caller=0x" without also sending its value. */
+ static void
+ pup_panic_header(uint64_t caller, uint64_t elr, uint64_t esr, uint64_t far,
+-    uint64_t thread, unsigned int reason, uint32_t wifi_stage)
++    uint64_t thread, unsigned int reason, uint32_t wifi_stage, bool saved, uint64_t lr)
+ {
+ #define PUP_LITERAL(s) pup_puts((s), sizeof(s) - 1)
+-	PUP_LITERAL("PICASSO PANIC caller=0x");
+-	pup_queue_hex64(caller);
+-	PUP_LITERAL(" ELR_EL1=0x");
++	if (saved) {
++		PUP_LITERAL("PICASSO SERROR saved_lr=0x");
++		pup_queue_hex64(lr);
++		PUP_LITERAL(" saved_pc=0x");
++	} else {
++		PUP_LITERAL("PICASSO PANIC caller=0x");
++		pup_queue_hex64(caller);
++		PUP_LITERAL(" ELR_EL1=0x");
++	}
+ 	pup_queue_hex64(elr);
+ 	PUP_LITERAL(" ESR_EL1=0x");
+ 	pup_queue_hex64(esr);
+@@ -2804,6 +2811,23 @@
+ 	picasso_usb_panic_flush();
+ }
+ 
++static uint32_t
++pup_wifi_stage(void)
++{
++	uint32_t *stage = &picasso_wifi_down_stage;
++	return stage != NULL ? __atomic_load_n(stage, __ATOMIC_ACQUIRE) : 0;
++}
++
++/* Only the unhandled, terminal SError path calls this. Use the exception
++ * frame, not the link register of a subsequent C panic wrapper. */
++void
++picasso_usb_panic_serror(uint64_t pc, uint64_t lr, uint32_t esr, uint64_t far)
++{
++	picasso_usb_panic_begin();
++	pup_panic_header(0, pc, esr, far, (uintptr_t)current_thread(), 0,
++	    pup_wifi_stage(), true, lr);
++}
++
+ /* Build 484 proved the post-WMI ARM64 SError is NOT the CE3 buffer reuse:
+  * 8 rotating buffers (distinct physical addresses on every ce3 send) still
+  * panic at the same instruction.  An asynchronous external abort should
+@@ -2905,9 +2929,8 @@
+ 	__asm__ volatile ("mrs %0, ESR_EL1" : "=r"(esr));
+ 	__asm__ volatile ("mrs %0, FAR_EL1" : "=r"(far));
+ 	__asm__ volatile ("mrs %0, ELR_EL1" : "=r"(elr));
+-	uint32_t *stage = &picasso_wifi_down_stage;
+ 	pup_panic_header(caller, elr, esr, far, (uintptr_t)current_thread(), reason,
+-	    stage != NULL ? __atomic_load_n(stage, __ATOMIC_ACQUIRE) : 0);
++	    pup_wifi_stage(), false, 0);
+ 	pup_puts("fmt: ", sizeof("fmt: ") - 1);
+ 	if (fmt != NULL) {
+ 		while (n < 400 && fmt[n] != '\0') {
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -400,7 +400,10 @@
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint32_t esr, vm_offset_t far)
+ {
+-#pragma unused (state, esr, far)
++	if (ESR_EC(esr) == ESR_EC_SERROR_INTERRUPT) {
++		extern void picasso_usb_panic_serror(uint64_t, uint64_t, uint32_t, uint64_t);
++		picasso_usb_panic_serror(get_saved_state_pc(state), get_saved_state_lr(state), esr, far);
++	}
+ 	panic_plain("Unhandled implementation specific error\n");
+ }
+ 
