@@ -151,3 +151,12 @@ Decisive negative result: kernel-side input pacing now delivers ~17ms/report (re
 Also validated in passing: Darwin-archive wifi repair flow works (llvm-ar --format=darwin is mandatory — GNU ar archives are silently ignored by Apple ld64, causing undefined-symbol link failures); canonical docker build path restored and documented in repo AGENTS.md.
 
 W25 dispatched: (1) cold-vs-warm repetition test — if repeated gestures to same content collapse toward 50ms, latency is content cold-start (decode/rasterize/surface warm-up) not structural pipeline stall; (2) backboardd thread-state attribution during the latency window.
+
+## 2026-11-27 — W25 final attribution: cold-start upstream content work — investigation closed
+
+Decisive experiments:
+- Warm/cold collapse: rightward repetitions 619→397→186.8ms (70% collapse by 3rd repetition); leftward low from the start (76.6/50.4/54.5ms). Warm controlled repetitions uniformly low.
+- Thread attribution: backboardd has ZERO runnable threads during cold misses (109/118 samples TH_WAIT) — it waits upstream, not blocked on IO/GPU/locks, not CPU-starved. SpringBoard threads are TH_RUN during the same window — actively producing.
+- CONCLUSION: residual first-frame latency is cold-start content/scene preparation inside SpringBoard (decode/rasterize for incoming page), not a frame-pipeline defect. It diminishes with warm usage which dominates real-world experience. Direction asymmetry = content-dependent cost. Fix direction would be userspace pre-caching, not pipeline surgery — diminishing returns for a port.
+
+FINAL STATE OF THE 120Hz GOAL: scanout 120Hz hardware-proven; frame pipeline sustained at true 120Hz cadence; GPU interrupt and fastcreate fixes validated across multiple boots; residual latency is content-preparation cost intrinsic to the OS, improving with use. Release image release/boot-w22-final.img.
