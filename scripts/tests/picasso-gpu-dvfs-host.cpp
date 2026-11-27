@@ -45,6 +45,7 @@ static bool requireLock=false,tear=false;static unsigned hiReads=0;
 static uint32_t coreRead(uint32_t addr){if(requireLock)assert(lock.owner==std::this_thread::get_id());return addr==kGmuGxPwrStatus?power:busy;}
 static uint32_t gpuRead(uint32_t addr){++gpuReads;if(addr==0x401)return tear?++hiReads:uint32_t(cycles>>32);return uint32_t(cycles);}
 static int gxWait(void *) {return 0;}
+static int PE_parse_boot_argn(const char *,void *,unsigned long) {return 0;}
 static AdrenoHfiStatus AdrenoHfiExchange(AdrenoHfi *h,unsigned id,const uint32_t *v,size_t words,unsigned budget,int(*wait)(void*),uint32_t*,size_t cap,size_t *count,uint32_t *error){
  if(requireLock)assert(lock.owner==std::this_thread::get_id());
  ++hfiCalls;assert(id==30 && words==3 && v[0]==1 && v[1]>=1 && v[1]<state.perfCount && v[2]==expectedBw);

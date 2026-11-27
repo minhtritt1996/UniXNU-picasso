@@ -279,12 +279,22 @@ extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cook
  * an event sleep. Every HFI request, sample, submit and reset holds g.lock. */
 static NativeAdrenoDvfsPolicy gDvfs;
 static bool gDvfsEnabled=false,gDvfsParked=false;
+static bool nativeAdrenoBootLog(const char *name)
+{
+    uint32_t on=0;
+    return PE_parse_boot_argn(name,&on,sizeof on) && on==1;
+}
 static uint32_t gDvfsVotes=0,gDvfsErrors=0,gDvfsInvalid=0;
 static uint64_t gDvfsReport=0,gDvfsWall=0,gDvfsBusy=0,gDvfsCycles=0;
 static uint64_t gDvfsLevelWall[16]={},gDvfsLevelBusy[16]={},gDvfsLevelCycles[16]={};
 static void nativeAdrenoDvfsReport(uint64_t now,const NativeAdrenoDvfsSample &s,bool park)
 {
     if(!park && now-gDvfsReport<5000000)return;
+    if(!nativeAdrenoBootLog("picasso-gpu-dcvs-log")) {
+        gDvfsReport=now;gDvfsWall=gDvfsBusy=gDvfsCycles=0;
+        for(uint32_t i=0;i<16;++i)gDvfsLevelWall[i]=gDvfsLevelBusy[i]=gDvfsLevelCycles[i]=0;
+        return;
+    }
     printf("PICASSO_GPU dcvs: ack_mhz=%u busy_permille=%llu cp_cycles_per_us=%llu "
         "window_us=%llu votes=%u errors=%u invalid=%u parked=%u measured_clock=0\n",
         s.hz[s.current]/1000000,(unsigned long long)(gDvfsWall?gDvfsBusy/gDvfsWall:0),
@@ -393,6 +403,7 @@ static void nativeAdrenoHangcheckWait()
 static void nativeAdrenoHangcheck(void *,wait_result_t)
 {
     uint32_t printed_fence=~0u,printed_second=~0u;
+    const bool hangLogs=nativeAdrenoBootLog("picasso-gpu-hang-log");
     printf("PICASSO_GPU maintenance hang_ms=500 mailbox=on-demand\n");
     for(;;) {
         nativeAdrenoHangcheckWait();
@@ -463,7 +474,7 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
         {
             const uint32_t f=native_adreno_hangcheck[2];
             const uint32_t second=poll_now?uint32_t(poll_now/1000000):native_adreno_hangcheck[0]/2;
-            if(!hung && f && f==printed_fence && second!=printed_second) {
+            if(hangLogs && !hung && f && f==printed_fence && second!=printed_second) {
                 printed_second=second;
                 printf("PICASSO_GPU hangcheck: polls=%u fence=%u hang_fence=%u retries=%u state=%x trylock=%u same=%u\n",
                     native_adreno_hangcheck[0],f,native_adreno_hangcheck[1],native_adreno_hangcheck[3],

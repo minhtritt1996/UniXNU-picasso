@@ -2039,10 +2039,10 @@ new file mode 100644
 +		pur_text_append(&diag, " rsc=");
 +		pur_text_u64(&diag, ud.resource[EP_RX]);
 +		pur_text_append(&diag, "\r\n");
-+		pur_emit_raw(diag.bytes, diag.length);
++		if (ud.trace_polling) pur_emit_raw(diag.bytes, diag.length);
 +		if (!(status & 1u) && remaining <= ud.rx_len) {
 +			uint32_t received = ud.rx_len - remaining;
-+			if (!ud.panic_mode) {
++			if (!ud.panic_mode && ud.trace_polling) {
 +				printf("PICASSO CDC: RX complete type=%u status=%x bytes=%u\n",
 +				    type, status, received);
 +			}
@@ -2127,7 +2127,7 @@ new file mode 100644
 +			ud.evt_pos = (ud.evt_pos + 4) % UD_EVT_SIZE;
 +			if (!ud.panic_mode &&
 +			    (event_ep != EP_TX || ud.trace_polling) &&
-+			    (event_ep == EP_RX || ud.events < 200)) {
++			    ((event_ep == EP_RX && ud.trace_polling) || ud.events < 200)) {
 +				pur_emit_event(ud.events, event_ep, ev);
 +			}
 +			ud.events++;

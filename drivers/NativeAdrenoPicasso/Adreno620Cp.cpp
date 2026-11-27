@@ -2061,8 +2061,11 @@ void addonReport(void *, wait_result_t)
     /* wf133: the UI comes up minutes after the third sample (wf132 saw the lock screen with the
      * +180 s counter still at the five setup submissions), so keep reporting: whether the
      * compositor's later frames are GPU work shows up here as the counter growing. */
+    uint32_t liveLogValue=0;
+    const bool liveLog=PE_parse_boot_argn("picasso-gpu-live-log",&liveLogValue,sizeof liveLogValue) && liveLogValue==1;
     for (unsigned round = 1;; ++round) {
         IOSleep(30000);
+        if(!liveLog)continue;
         /* Write-combine maintenance cost, cumulative: the per-submission re-assertion walks every page of every write-combined
          * mapping (the fix for XNU resetting attributes on a view teardown), and the cache-maintenance passes. A submission's
          * share of these is the suspect when a client's submit call is slower than the work it describes. */
