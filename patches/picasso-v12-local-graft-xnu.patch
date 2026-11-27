@@ -12,7 +12,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  static void
  picasso_graft_one(proc_t p, user_addr_t scratch, const char *source, const char *point, int slot)
  {
-@@ -10040,12 +10040,69 @@
+@@ -10040,12 +10040,117 @@
  	}
  }
  static void
@@ -71,6 +71,53 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	printf("PICASSO_SSH spawn error=%d retval=%d pid=%d\n", error, retval, child_pid);
 +}
 +static void
++picasso_spawn_audio_tone(proc_t p, user_addr_t scratch)
++{
++	static int spawned = 0;
++	uint32_t enabled = 0;
++	if (spawned || !PE_parse_boot_argn("picasso-audio-open", &enabled, sizeof(enabled)) || enabled != 1) { return; }
++	spawned = 1;
++	const char *path = "/private/var/ngpu/audio-tools/picasso-tone";
++	const char *envp_s[] = {
++		"PATH=/bin:/usr/bin:/sbin:/usr/sbin:/private/var/ngpu/bin",
++		"HOME=/private/var/root",
++		NULL
++	};
++	user_addr_t cur = scratch + 0x600;
++	uint64_t argv_ptrs[2] = {0};
++	uint64_t envp_ptrs[4] = {0};
++	int error = copyout(path, cur, strlen(path) + 1);
++	argv_ptrs[0] = (uint64_t)cur;
++	cur = (cur + strlen(path) + 1 + 7) & ~7ULL;
++	for (int i = 0; !error && envp_s[i] != NULL; i++) {
++		size_t len = strlen(envp_s[i]) + 1;
++		if ((error = copyout(envp_s[i], cur, len))) { break; }
++		envp_ptrs[i] = (uint64_t)cur;
++		cur = (cur + len + 7) & ~7ULL;
++	}
++	user_addr_t u_argv = cur;
++	if (!error) { error = copyout(argv_ptrs, u_argv, sizeof(argv_ptrs)); }
++	cur += sizeof(argv_ptrs);
++	user_addr_t u_envp = cur;
++	if (!error) { error = copyout(envp_ptrs, u_envp, sizeof(envp_ptrs)); }
++	cur += sizeof(envp_ptrs);
++	user_addr_t u_pid = cur;
++	int32_t zero_pid = 0, retval = 0, child_pid = 0;
++	if (!error) { error = copyout(&zero_pid, u_pid, sizeof(zero_pid)); }
++	if (!error) {
++		struct posix_spawn_args uap = {
++			.pid = u_pid,
++			.path = argv_ptrs[0],
++			.adesc = 0,
++			.argv = u_argv,
++			.envp = u_envp,
++		};
++		error = posix_spawn(p, &uap, &retval);
++		(void)copyin(u_pid, &child_pid, sizeof(child_pid));
++	}
++	printf("PICASSO_AUDIO_TONE spawn error=%d retval=%d pid=%d\n", error, retval, child_pid);
++}
++static void
  picasso_preboot_graft(proc_t p, user_addr_t scratch)
  {
  	picasso_graft_one(p, scratch, "/private/var/ngpu/preboot", "/private/preboot", 0);
@@ -79,6 +126,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	picasso_graft_one(p, scratch, "/private/var/ngpu/ssh/lib", "/usr/lib", 3);
 +	picasso_graft_one(p, scratch, "/private/var/ngpu/daemons", "/Library/LaunchDaemons", 4);
 +	picasso_spawn_dropbear(p, scratch);
++	picasso_spawn_audio_tone(p, scratch);
  }
  #endif
  static int

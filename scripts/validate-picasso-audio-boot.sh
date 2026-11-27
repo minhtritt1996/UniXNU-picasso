@@ -8,6 +8,7 @@ SERIAL=${PICASSO_FASTBOOT_SERIAL:-f9f3d7b0}
 IP=${PICASSO_DEVICE_IP:-10.14.41.166}
 STAMP=$(date +%Y%m%d-%H%M%S)
 LOGDIR=$ROOT/out/picasso/logs
+if ! mkdir -p "$LOGDIR" 2>/dev/null || [ ! -w "$LOGDIR" ]; then LOGDIR=$ROOT/build/logs; fi
 mkdir -p "$LOGDIR"
 LOG=$LOGDIR/audio-boot-$STAMP.log
 SUMMARY=$LOGDIR/audio-boot-$STAMP.summary
@@ -30,7 +31,7 @@ echo "fastboot boot starting; log=$LOG"
 fastboot boot "$IMAGE" || { kill "$CAPTURE_PID" 2>/dev/null || true; exit 4; }
 # Let the boot, userspace, Wi-Fi and audio services come up while capture remains open.
 sleep "$SECONDS_TO_CAPTURE"
-# Try the userland end-to-end tone once Wi-Fi/ssh is available.
+# Optionally rerun the signed userclient tone/capture helper when Wi-Fi/ssh is available.
 echo '--- ssh tone validation ---' | tee -a "$SUMMARY"
 SSH_OK=0
 for _ in $(seq 1 30); do
@@ -59,9 +60,20 @@ wait "$CAPTURE_PID" 2>/dev/null || true
     'PICASSO_ADSP firmware validated=1' \
     'PICASSO_ADSP boot stage=ready authenticated=1 ready=1' \
     'PICASSO_AUDIO published=1' \
-    'PICASSO_AUDIO client-init'; do
+    'PICASSO_AUDIO client-init' \
+    'PICASSO_AUDIO_TONE spawn error=0'; do
     if grep -F "$pattern" "$LOG" >/dev/null 2>&1; then echo "PASS $pattern"; else echo "MISS $pattern"; fi
   done
+  if grep -E 'PICASSO_AUDIO session=.*submitted=[1-9][0-9]*.*complete=1 drained=1 clean=1 error=0' "$LOG" >/dev/null 2>&1; then
+    echo 'PASS playback DMA session completed cleanly'
+  else
+    echo 'MISS playback DMA session completed cleanly'
+  fi
+  if grep -E 'PICASSO_MIC stopped .*frames=[1-9][0-9]* delivered=[1-9][0-9]* gaps=[0-9]+ clean=1' "$LOG" >/dev/null 2>&1; then
+    echo 'PASS microphone capture stopped cleanly with delivered frames'
+  else
+    echo 'MISS microphone capture stopped cleanly with delivered frames'
+  fi
   echo '--- audio/adsp lines ---'
   grep -E 'PICASSO_(AUDIO|ADSP)|AudioServerPlugIn|mediaserverd|glink|apr' "$LOG" 2>/dev/null | tail -200 || true
 } | tee -a "$SUMMARY"

@@ -43,6 +43,8 @@ PATCH_FINGERPRINT=$(
     done
     printf '%s\n' scripts/prepare-xnu-source.py
     shasum -a 256 scripts/prepare-xnu-source.py | awk '{print $1}'
+    printf '%s\n' "$UNIXNU_DEVICE/patches/picasso-v12-local-graft-xnu.patch"
+    shasum -a 256 "$UNIXNU_DEVICE/patches/picasso-v12-local-graft-xnu.patch" | awk '{print $1}'
   } | shasum -a 256 | awk '{print $1}'
 )
 PATCH_STAMP=.cache/xnu-work/.picasso-patch-fingerprint

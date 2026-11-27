@@ -66,7 +66,7 @@
  	native_gpu_addon_mount(p, scratch, 0x400, extensions_source, sizeof(extensions_source), extensions_point,
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4644,6 +4644,23 @@
+@@ -4644,6 +4644,27 @@
  	return false;
  }
  
@@ -81,8 +81,12 @@
 +	    client->getProvider() != service) return false;
 +	proc_t process = proc_self();
 +	const char *identity = process ? csproc_get_identity(process) : NULL;
-+	bool grant = process && proc_task(process) == owner && csproc_get_platform_binary(process) &&
++	bool server = process && proc_task(process) == owner && csproc_get_platform_binary(process) &&
 +	    identity && !strcmp(identity, "com.apple.mediaserverd");
++	uint32_t validationOpen = 0;
++	PE_parse_boot_argn("picasso-audio-open", &validationOpen, sizeof(validationOpen));
++	bool validation = validationOpen == 1 && identity && !strcmp(identity, "picasso-tone");
++	bool grant = process && proc_task(process) == owner && (server || validation);
 +	if (process) proc_rele(process);
 +	return grant;
 +}
@@ -90,7 +94,7 @@
  kern_return_t
  is_io_service_open_extended(
  	io_object_t _service,
-@@ -4854,12 +4871,20 @@
+@@ -4854,12 +4875,20 @@
  
  			OSSafeReleaseNULL(requiredEntitlement);
  

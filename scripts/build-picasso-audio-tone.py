@@ -40,17 +40,19 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--base-addon', type=Path, required=True)
     parser.add_argument('--base-trustcache', type=Path, required=True)
+    parser.add_argument('--direct', action='store_true', help='build the direct PicassoAudio playback/capture validation helper')
     args = parser.parse_args()
     out = args.output.resolve(); out.mkdir(parents=True, exist_ok=True)
     sdk = Path(os.environ.get('PICASSO_AUDIO_SDK', str(Path.home() / 'theos/sdks/iPhoneOS16.5.sdk')))
     cc = os.environ.get('PICASSO_AUDIO_CC') or shutil.which('clang-18')
     ld = os.environ.get('PICASSO_AUDIO_LD') or shutil.which('ld64.lld-18')
     if not sdk.is_dir() or not cc or not ld: raise ValueError('Missing iPhoneOS SDK or clang/ld64.lld 18')
-    source = ROOT / 'scripts/tests/picasso-tone-ios.c'
+    source = ROOT / ('scripts/tests/picasso-tone-direct-ios.c' if args.direct else 'scripts/tests/picasso-tone-ios.c')
+    frameworks = ['IOKit', 'CoreFoundation'] if args.direct else ['AudioToolbox', 'CoreFoundation']
     obj = out / 'picasso-tone.o'; binary = out / 'picasso-tone'
     commands = [
         [cc, '-target', 'arm64-apple-ios16.0', '-isysroot', str(sdk), '-O2', '-Wall', '-Wextra', '-Werror', '-c', str(source), '-o', str(obj)],
-        [ld, '-arch', 'arm64', '-platform_version', 'ios', '16.0', '16.5', '-execute', '-syslibroot', str(sdk), '-lSystem', '-framework', 'AudioToolbox', '-framework', 'CoreFoundation', str(obj), '-o', str(binary), '-adhoc_codesign'],
+        [ld, '-arch', 'arm64', '-platform_version', 'ios', '16.0', '16.5', '-execute', '-syslibroot', str(sdk), '-lSystem', *(item for framework in frameworks for item in ('-framework', framework)), str(obj), '-o', str(binary), '-adhoc_codesign'],
     ]
     for index, command in enumerate(commands):
         run = subprocess.run(command, capture_output=True, text=True)
