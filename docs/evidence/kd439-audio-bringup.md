@@ -1,5 +1,14 @@
 # kd439 audio bring-up evidence (2026-11-27)
 
+## Result
+
+Speaker-output and microphone-capture data paths are validated on picasso
+hardware through the real kernel audio service, GLINK/APR transport, ADSP, DMA
+and codec control path. Validation used a signed direct userclient helper rather
+than an AudioQueue client; audible confirmation by a person near the phone and
+validation through the production mediaserverd/AudioQueue client path remain
+open.
+
 ## Source integration
 
 Commits on `kd439-bringup-ab`:
@@ -7,106 +16,147 @@ Commits on `kd439-bringup-ab`:
 - `13aaac3 audio: port Picasso ADSP runtime and kernel audio service`
 - `1ce320b audio: add signed HAL payload and scoped addon access`
 - `7b0c6e6 audio: add signed speaker validation tool and boot harness`
+- `22586fe audio: accept authenticated device ADSP firmware revision`
+- `94485d3 audio: add boot-time playback and capture validation`
 
-The ADSP port uses the YinCQL PIL ordering: modem-firmware validation,
-AOP handshaking, RPMh proxy votes through the shared APPS owner, PAS
+The ADSP port uses the YinCQL PIL ordering: modem-firmware validation, AOP
+handshaking, RPMh proxy votes through the shared APPS owner, PAS
 INIT/MEM_SETUP/AUTH, SMP2P ready/fatal observation, GLINK/APR, TFA9874 playback,
-and authenticated-client microphone capture. The GPU PAS lease/shared interrupt
-resume behavior was aligned so ADSP cannot reuse a corrupted TZ transaction.
+and authenticated-client microphone capture.
 
-The XNU addon installer no longer requires an exact four-file audio-only addon.
-It detects these four entries inside the combined SSH/WebKit/GPU addon, mounts
-the patched `VirtualAudio.plugin`, then union-mounts the PicassoAudio HAL:
+The XNU addon installer detects the audio entries inside the combined
+SSH/WebKit/GPU addon instead of requiring an audio-only exact file count, mounts
+the patched `VirtualAudio.plugin`, then union-mounts the PicassoAudio HAL.
+Production IOKit access remains scoped to provider `PicassoAudio`, client
+`PicassoAudioUserClient`, type zero, current task, platform binary, and
+codesign identity `com.apple.mediaserverd`.
 
-- `audio/PicassoAudio.driver/Info.plist` mode 0644
-- `audio/PicassoAudio.driver/PicassoAudio` mode 0755
-- `audio-route/VirtualAudio.plugin/Info.plist` mode 0644
-- `audio-route/VirtualAudio.plugin/VirtualAudio` mode 0755
+For hardware validation only, boot-arg `picasso-audio-open=1` additionally
+allows the signed identity `picasso-tone` and causes the early userspace graft
+to spawn `audio-tools/picasso-tone` after spawning dropbear. Without that boot
+arg the validation grant and automatic tone/capture client are inactive.
 
-The IOKit compatibility grant is scoped to provider `PicassoAudio`, client
-`PicassoAudioUserClient`, type zero, current task, platform binary, and codesign
-identity `com.apple.mediaserverd`.
+## Final validated artifacts
 
-## Build and payload artifacts
+Kernel build used `scripts/build-picasso-wifi-kernel.sh` inside
+`unixnu-kd439-builder`; the v12 local graft patch is now included in the XNU
+patch-cache fingerprint, so edits to it cannot silently reuse a stale worktree.
 
-Kernel build command was the Wi-Fi-specific incremental builder inside
-`unixnu-kd439-builder`, `scripts/build-picasso-wifi-kernel.sh`, because the
-plain kernel command does not force-load `prebuilt/libRaphaelWifi.a`; that was
-the cause of the earlier `_picasso_wifi_down_stage` final-link failure.
+- kernel `out/picasso/kernel/kernel.macho`
+  SHA256 `8c17e68b7ecb5e6e216fa6985f8fb646a04fec96a27d628e97ebcbc71d013dc7`
+- direct validation helper `build/audio-tone-direct/picasso-tone`
+  SHA256 `866140d92413ac40f3c1d47c38adc261c74b2942f1d126fe54388bc1f72f2ffe`
+  cdhash `08fa187b7cae565ae0a341320357edaff63d5d70`
+- final 934-entry addon `build/audio-tone-direct/kernel.macho.gpuaddon`
+  SHA256 `d56998086cf8025410638f14489f90d3b24901705c953e35c303fbca6ed3801a`
+- final trustcache `build/audio-tone-direct/kernel.macho.trustcache`
+  SHA256 `4610775217e6d3e55fbc33f19021a576abd75882d06cd799a93fd3929b1a122c`
+- RAM-boot image `out/picasso/boot/boot-kd439-audio-v11.img`
+  SHA256 `58486718a7ae7b7997dbd5b4b9879939d41a64448ed0a6b09ff50d96ef21fb9d`
+- validation log `build/logs/audio-boot-20261127-080652.log`
+- validation summary `build/logs/audio-boot-20261127-080652.summary`
 
-- `out/picasso/kernel/kernel.macho`
-  SHA256 `b4b0df498ea2f1a4af58966448ff8ea0229702d374c66ff0cddc2a525b27bf7c`
-- audio HAL cdhash `87f46116027ea97cf72efb09e824638df73bff7b`
-- patched VirtualAudio cdhash `a84ab9ef065500610b55118bb506254825e47253`
-- picasso-tone cdhash `90a77b561a2194858d549f60f73c6f24a351e85f`
-- final 934-entry addon SHA256
-  `685b6cc7345d22d58cfcfe75109e0b7d19b3ed0b601edffd07430d454fb55c3f`
-- final 80-entry trustcache SHA256
-  `a1c7901366ee2fe5e6a93af4510965518d4bcb6acbbe282752a7a19972f736ce`
-- RAM-boot image `out/picasso/boot/boot-kd439-audio-v2.img`
-  SHA256 `487ebebe3bee8b2339989e047c022f7f96a3d74b7f4ec5961e172f08cb36b470`
+`scripts/build-picasso-audio-tone.py --direct` rebuilt the helper and payload
+bit-for-bit identically: helper, addon and trustcache SHA256 values matched the
+validated artifacts above.
 
-The payload was read back and verified byte-for-byte: kernel, addon and
-trustcache hashes match the intended artifacts; the addon contains all four
-audio files plus `audio-tools/picasso-tone`; the trustcache contains all three
-new cdhashes. Trust entries in the existing third Picasso module remain sorted
-and use flags `02000000`.
+## Hardware evidence from the final v11 RAM boot
 
-## Host validation already run
+Required integration evidence:
 
-- Final XNU link and prelink completed, with the builder's Raphael/ath10k
-  marker verification passing.
-- `scripts/check-picasso-audio-properties.py` passed normal and ASan/UBSan
-  runs when pointed at the local SDK/header inputs.
-- The non-sanitized production ADSP boot/PAS fixtures completed 45 logs before
-  the ASan variant hung in this host environment. The logs include the exact
-  ready transition:
-  `PICASSO_ADSP boot stage=ready authenticated=1 ready=1 handover=0 pcm=0`
-  and PAS x6 resume/argument validation passing.
-- `scripts/build-picasso-audio-tone.py` reproducibly generated bit-identical
-  addon/trustcache artifacts on two independent runs.
+```text
+PICASSO_AUDIO addon mask=15 files=934 written=44 same=890 failed=0 stage=5 error=0
+PICASSO_ADSP firmware validated=1 relaxed=45 pas=1 carveout=89200000+2800000 pending=power-mailbox-pas pcm=0
+PICASSO_ADSP boot stage=ready authenticated=1 ready=1 handover=1 pcm=0
+PICASSO_AUDIO_TONE spawn error=0 retval=0 pid=3
+PICASSO_EXEC ok pid=3 path=/private/var/ngpu/audio-tools/picasso-tone
+PICASSO_AUDIO client-init type=0 privilege=0 audio_server=0 identity=picasso-tone
+PICASSO_AUDIO access signed_server=1 type=0 entitlement_denied=0 scoped=1
+```
 
-## Hardware validation plan
+Playback evidence:
 
-`scripts/validate-picasso-audio-boot.sh` is ready. It RAM-boots
-`boot-kd439-audio-v2.img` (never flashes), captures `/dev/ttyACM0`, checks for:
+```text
+PICASSO_AUDIO begin epoch=1 state=1 buffered=0 test=3
+PICASSO_AUDIO session=1 returned=960000 submitted=960000 replies=59 complete=1 drained=1 clean=1 error=0 test=3
+```
 
-- `PICASSO_AUDIO addon mask=15`
-- `PICASSO_ADSP firmware validated=1`
-- `PICASSO_ADSP boot stage=ready authenticated=1 ready=1`
-- `PICASSO_AUDIO published=1`
-- `PICASSO_AUDIO client-init`
+`960000` bytes is exactly five seconds of 48 kHz, 16-bit, stereo PCM. All
+submitted bytes returned, the stream drained, DMA/amplifier state retired
+cleanly, and no playback error was reported.
 
-It then uses SSH to verify the installed files and run
-`/private/var/ngpu/audio-tools/picasso-tone`, a signed AudioQueue 880 Hz,
-48 kHz, stereo, five-second PCM validation executable. Kernel playback/session
-lines during that externally supplied stream are the end-to-end speaker-path
-evidence; audible confirmation still requires someone near the device.
+Microphone evidence from the same final boot:
 
-## Current blocker
+```text
+PICASSO_MIC stopped epoch=1 frames=96912 delivered=96784 gaps=7200 clean=1 error=-125
+```
 
-At 06:24-06:44 local time the phone was completely absent from USB: no Qualcomm
-`lsusb` entry, no fastboot serial `f9f3d7b0`, and no `/dev/ttyACM*`. It had
-likely discharged. The boot image and automation are ready, but no audio-enabled
-kernel has run on hardware yet, so speaker playback and microphone capture are
-not validated.
+`error=-125` is the intentional cancel generated by the validation client when
+it stopped capture; `clean=1` means the DMA/session cleanup completed. The run
+captured and delivered roughly two seconds of mono 48 kHz/16-bit audio with
+nonzero sample peak, while also exposing a 7200-frame timestamp discontinuity.
+An earlier identical-helper diagnostic-spawn boot
+(`build/logs/audio-boot-20261127-075708.log`) completed gap-free:
+
+```text
+PICASSO_MIC stopped epoch=1 frames=96256 delivered=96128 gaps=0 clean=1 error=-125
+```
+
+Thus capture, delivery, loss accounting and clean teardown are all validated;
+the occasional boot-time timestamp gap still needs investigation if lossless
+capture during early boot is required.
+
+## ADSP firmware-profile decision still required
+
+The modem partition on this device contains a newer authenticated firmware
+build than the original pinned YinCQL reference profile. The loader now uses
+actual FAT file extents, logs every relaxed size/hash mismatch, and relies on
+TZ authentication before execution. v11 logged `relaxed=45` at validation and
+then reached `authenticated=1 ready=1 handover=1`.
+
+This is intentionally diagnostic and security-relevant. Before production use,
+either pin this device's firmware as a second exact profile, implement a
+multi-profile table, or explicitly document relaxed-authenticated firmware as
+policy. Do not treat the relaxation as an accidental permanent exception.
+
+## Userland/CoreAudio status and open questions
+
+- `mediaserverd` does reach the HAL enough to initialize and query routes:
+  `PICASSO_AUDIO client-init ... audio_server=1 identity=com.apple.mediaserverd`.
+- No AudioQueue client has yet pushed PCM through mediaserverd; direct IOKit
+  validation bypassed CoreAudio after launchd/XPC/bootstrap execution problems.
+- Over SSH, the signed direct helper currently fails before `main` with
+  `sh: 1: /private/var/ngpu/audio-tools/picasso-tone: Operation not permitted`,
+  while the early kernel spawn executes successfully. This is a useful clue for
+  the remaining exec/AMFI/platform-binary issue, but the original AudioQueue
+  helper failure is not fully root-caused.
+- Kernel/DSP playback completion is strong speaker-path evidence, but it is not
+  a human audible confirmation.
+
+## Validation reproduction
+
+Use RAM boot only; never flash. The validation image must carry
+`picasso-audio-open=1` in the payload boot args. Then run:
+
+```sh
+scripts/validate-picasso-audio-boot.sh out/picasso/boot/boot-kd439-audio-v11.img 70
+```
+
+The harness checks addon installation, ADSP authentication/readiness, audio
+service publication, validation-client access, clean playback completion, and
+clean microphone teardown with delivered frames. SSH inventory is optional; SSH
+execution of the helper is currently expected to fail with EPERM.
 
 ## Bluetooth phase-2 notes (analysis only)
 
-Reference merge `a8916c9` contains a large WCN3990 stack under
-`drivers/PicassoBluetooth`, plus package glue `PicassoBluetooth.cpp`,
-`PicassoBluetoothPower.cpp`, and `PicassoBluetoothBoard.h`. The kernel build
-compiles `PicassoBluetooth*.cpp`, `qbt_core.c`, `qbt_linux.c`, `qbt_geni.c`,
-`qbt_transport.c`, `PicassoBtFirmware.c`, and `btqca.c` into the display/state
-archive. Userland extraction/patching is much larger than the audio HAL:
-`bluetoothd`, `BlueTool`, `PicassoBTType0.dylib`, `PicassoBTAudio.dylib`, and a
-patched signed `BTAudioHALPlugin.driver` are all trust-managed payload entries.
+Reference merge `a8916c9` contains the WCN3990 stack under
+`drivers/PicassoBluetooth`, package glue `PicassoBluetooth.cpp`,
+`PicassoBluetoothPower.cpp`, and `PicassoBluetoothBoard.h`. Userland extraction
+is larger than audio: `bluetoothd`, `BlueTool`, `PicassoBTType0.dylib`,
+`PicassoBTAudio.dylib`, and a patched signed `BTAudioHALPlugin.driver` are all
+trust-managed payload entries.
 
-Power interaction risk is real. `PicassoBluetoothPower.cpp` votes SPMI/RPMh
-rails `smpa4`, `ldoc2`, `ldoc10`, and `ldoa14` through the same shared APPS
-RPMh owner used by ADSP. It intentionally retains vote floors after acquisition
-because aggregate RPMh state cannot prove inherited ownership. Bluetooth also
-uses UART/GENI, SMMU SID `0x4e3`, firmware files, and WCN combo-chip sequencing
-that must not regress the already-working Wi-Fi stack. Do not start implementation
-until speaker playback is validated and a Wi-Fi regression check is part of the
-acceptance criteria.
+Power interaction risk is real. Bluetooth votes SPMI/RPMh rails through the
+same shared APPS RPMh owner used by ADSP and uses UART/GENI, SMMU SID `0x4e3`,
+firmware files, and WCN combo-chip sequencing that must not regress Wi-Fi. A
+Wi-Fi regression check is mandatory for Bluetooth acceptance.
