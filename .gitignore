@@ -7,3 +7,8 @@ build/
 __pycache__/
 *.py[cod]
 /picasso-diagnostics/
+.tmp-inspect/
+HANDOFF-DEVIN.md
+addon-ssh-webkit.bin
+ssh-webkit-v*-trust.bundle
+*.pre-*

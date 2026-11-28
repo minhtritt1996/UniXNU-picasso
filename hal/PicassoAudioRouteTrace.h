@@ -26,6 +26,8 @@ static Boolean (*gRouteHas)(AudioObjectID,const AudioObjectPropertyAddress *);
 static OSStatus (*gRouteSet)(AudioObjectID,const AudioObjectPropertyAddress *,UInt32,const void *,UInt32,const void *);
 static void (*gRouteThrow)(void *,void *,void (*)(void *));
 static void routeNote(unsigned kind,OSStatus result,unsigned selector,unsigned object,unsigned scope,unsigned element,unsigned op){
+    // Production boot must not turn every CoreAudio route query into a kernel IPC.
+    if(kind<12)return;
     // Queue only; do not submit IOKit notes or wait behind HAL locks here.
     if(pthread_mutex_trylock(&gRouteLock))return;
     PicassoAudioClientNote n={1,kind,result,selector,object,0,scope,element,op};
@@ -71,7 +73,12 @@ static Boolean routeHas(AudioObjectID o,const AudioObjectPropertyAddress *a){
     Boolean r=gRouteHas(o,a);if(!r)routeProperty(11,o,a,0,2);return r;
 }
 static OSStatus routeSet(AudioObjectID o,const AudioObjectPropertyAddress *a,UInt32 qs,const void *q,UInt32 size,const void *data){
-    OSStatus r=gRouteSet(o,a,qs,q,size,data);routeProperty(12,o,a,r,3);return r;
+    OSStatus r=gRouteSet(o,a,qs,q,size,data);
+    if(a && a->mSelector==0x64617463 && data && size>=4){
+        unsigned category=0;memcpy(&category,data,sizeof category);
+        routeNote(12,r,a->mSelector,o,a->mScope,category,3);
+    }else routeProperty(12,o,a,r,3);
+    return r;
 }
 // A failed route currently gives only "nort". Capture the port registry at
 // that failure without taking foreign locks. The bounded snapshot is only an
@@ -137,6 +144,12 @@ static bool routePortLayoutMatches(const struct mach_header_64 *h){
     }
     return true;
 }
+static uint64_t routeProductOverride(void){
+    uint64_t product=gRouteProduct?gRouteProduct():(uint64_t)-1;
+    // Picasso has no Apple product-hash backing store, so MobileGestalt answers -1.
+    // Use a real 20H392 product hash which VirtualAudio maps to product ID 81.
+    return product==(uint64_t)-1?0xd8be39d9ULL:product;
+}
 static void routeThrow(void *thrown,void *type,void (*destroy)(void *)){
     uintptr_t at=(uintptr_t)__builtin_return_address(0);
     // The verified arm64 20H392 CAException is 16 bytes: vtable at 0,
@@ -187,15 +200,15 @@ static void routeImageAdded(const struct mach_header *header,intptr_t slide){
     const struct mach_header_64 *h=(const void *)header;
     if(!routeImageMatches(h) || (uintptr_t)slide!=(uintptr_t)h){routeNote(14,-1,0,0,0,0,0);return;}
     int variant=routeOptionalVariant((uintptr_t)h);routeNote(14,variant<0?-1:0,11,variant<0?0:(unsigned)variant,0,0,6);
-    static const uintptr_t offsets[5]={0x60c100,0x60c108,0x60c110,0x60c138,0x60cc00};
-    static const char *const names[5]={"AudioObjectGetPropertyData","AudioObjectGetPropertyDataSize","AudioObjectHasProperty","AudioObjectSetPropertyData","__cxa_throw"};
-    void *hooks[5]={(void *)routeGet,(void *)routeSize,(void *)routeHas,(void *)routeSet,(void *)routeThrow};
-    void *resolved[5];
-    for(unsigned i=0;i<5;++i){
+    static const uintptr_t offsets[6]={0x60c100,0x60c108,0x60c110,0x60c138,0x60cc00,0x60c628};
+    static const char *const names[6]={"AudioObjectGetPropertyData","AudioObjectGetPropertyDataSize","AudioObjectHasProperty","AudioObjectSetPropertyData","__cxa_throw","MGGetProductType"};
+    void *hooks[6]={(void *)routeGet,(void *)routeSize,(void *)routeHas,(void *)routeSet,(void *)routeThrow,(void *)routeProductOverride};
+    void *resolved[6];
+    for(unsigned i=0;i<6;++i){
         resolved[i]=dlsym(RTLD_DEFAULT,names[i]);
         if(!resolved[i] || *(void **)((uintptr_t)h+offsets[i])!=resolved[i]){routeNote(14,-2,i,0,0,0,0);return;}
     }
-    gRouteProduct=(void *)dlsym(RTLD_DEFAULT,"MGGetProductType");
+    gRouteProduct=(void *)resolved[5];
     gRouteGet=(void *)resolved[0];gRouteSize=(void *)resolved[1];gRouteHas=(void *)resolved[2];
     gRouteSet=(void *)resolved[3];gRouteThrow=(void *)resolved[4];gRouteBase=(uintptr_t)h;
     gRoutePortLayout=routePortLayoutMatches(h);routeNote(14,gRoutePortLayout?0:-1,9,0,0,0,6);
@@ -211,9 +224,9 @@ static void routeImageAdded(const struct mach_header *header,intptr_t slide){
     }
     rc=vm_protect(mach_task_self(),page,(vm_size_t)pagesize,false,VM_PROT_READ|VM_PROT_WRITE|VM_PROT_COPY);
     if(rc){routeNote(14,rc,1,0,0,0,0);return;}
-    for(unsigned i=0;i<5;++i)__atomic_store_n((void **)((uintptr_t)h+offsets[i]),hooks[i],__ATOMIC_RELEASE);
+    for(unsigned i=0;i<6;++i)__atomic_store_n((void **)((uintptr_t)h+offsets[i]),hooks[i],__ATOMIC_RELEASE);
     rc=vm_protect(mach_task_self(),page,(vm_size_t)pagesize,false,regionInfo.protection);
-    routeNote(14,rc,2,5,0,0,0);
+    routeNote(14,rc,2,6,0,0,0);
     if(gRouteProduct)atomic_store_explicit(&gRouteSampleProduct,true,memory_order_release);
 }
 #if !__has_feature(ptrauth_calls)

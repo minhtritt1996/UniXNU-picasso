@@ -25,7 +25,7 @@ struct RootLayout {
   uint32_t ext4Blocks;                    // s_blocks_count_lo at byte 1028
 };
 
-static uint8_t gScratch[kDataMax];
+static uint8_t gScratch[131072];
 
 static uint32_t le32 (const uint8_t *at)
 {

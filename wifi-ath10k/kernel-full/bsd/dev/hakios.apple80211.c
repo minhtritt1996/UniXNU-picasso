@@ -566,18 +566,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		if (!hakios_sta_present()) {
 			return EBUSY;
 		}
-		/* wifid repeats this ask hundreds of times while it boots (269 in one boot, which then took
-		 * 344 s to its first frame against 150 s without wifid); one all-channel scan per 10 s serves
-		 * them, the others are taken without a new scan and read the last results. */
-		static uint64_t last_everything;
-		uint64_t now = mach_absolute_time(), since_ns = 0;
-		absolutetime_to_nanoseconds(now - last_everything, &since_ns);
-		if (last_everything != 0 && since_ns < 10ull * NSEC_PER_SEC) {
-			snprintf(said, said_size, " (a scan for several names: the last scan's results)");
-			return 0;
-		}
-		last_everything = now;
-		snprintf(said, said_size, " (a scan for several names: a scan of every channel)");
+		snprintf(said, said_size, " (a scan for several names: every channel, cached when fresh)");
 		lck_mtx_lock(&apple80211_lock);
 		result_next = 0;
 		lck_mtx_unlock(&apple80211_lock);
@@ -587,12 +576,25 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	case 419:
 		return 0;
 	case 51: {                              /* the country code: kept for the gets, not applied to the radio */
+		struct {
+			uint32_t version;
+			char cc[4];
+		} asked_versioned;
 		char asked[4] = "";
 		int error;
 
-		if (request->req_len < 2 || request->req_len > sizeof(asked) || (error = copyin(request->req_data, asked,
-		    request->req_len)) != 0) {
-			return request->req_len < 2 || request->req_len > sizeof(asked) ? EINVAL : error;
+		if (request->req_len == sizeof(asked_versioned)) {
+			/* wifid's modern setter sends { version, cc[4] }; the getter still asks for cc[3]. */
+			if ((error = copyin(request->req_data, &asked_versioned, sizeof(asked_versioned))) != 0) {
+				return error;
+			}
+			memcpy(asked, asked_versioned.cc, sizeof(asked));
+		} else if (request->req_len >= 2 && request->req_len <= sizeof(asked)) {
+			if ((error = copyin(request->req_data, asked, request->req_len)) != 0) {
+				return error;
+			}
+		} else {
+			return EINVAL;
 		}
 		asked[3] = 0;
 		memcpy(country_code, asked, sizeof(country_code));
@@ -627,12 +629,17 @@ post(uint32_t code, const void *data, uint32_t length)
 void
 hakios_apple80211_event(enum hakios_sta_event event, int status)
 {
-	static unsigned said;
+	static unsigned said, scan_said;
 
-	if (said < 200) {
+	if (event == HAKIOS_STA_SCAN_DONE) {
+		if (scan_said < 10) {
+			scan_said++;
+			printf("apple80211: the station says: a scan is over, %d\n", status);
+		}
+	} else if (said < 200) {
 		said++;
-		printf("apple80211: the station says: %s, %d\n", event == HAKIOS_STA_POWER ? "power" : event == HAKIOS_STA_SCAN_DONE ?
-		    "a scan is over" : event == HAKIOS_STA_JOIN_DONE ? "a join is over" : "the link", status);
+		printf("apple80211: the station says: %s, %d\n", event == HAKIOS_STA_POWER ? "power" :
+		    event == HAKIOS_STA_JOIN_DONE ? "a join is over" : "the link", status);
 	}
 	switch (event) {
 	case HAKIOS_STA_POWER:
@@ -744,8 +751,8 @@ hakios_apple80211_ioctl(u_long command, void *data)
 	proc_selfname(who, sizeof(who));
 	error = is_set ? set(request, what, sizeof(what)) : get(request);
 	note(request, is_set, error);
-	/* (a request that is repeated for ever is said a few hundred times) */
-	if (said < 800) {
+	/* (a request that is repeated for ever is said enough times to identify it without spamming CDC) */
+	if (said < 160) {
 		said++;
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==

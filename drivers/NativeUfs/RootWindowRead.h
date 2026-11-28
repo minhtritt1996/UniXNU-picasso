@@ -62,7 +62,7 @@ struct UfsVerifiedReadStats {
 // buffer; optional storage supplies up to seven more records. The window lock
 // covers lookup, replacement, verification and copying. The owner policy is
 // immutable for this lifetime; reset before changing it or these buffers.
-static constexpr unsigned kUfsVerifiedCacheRecords = 8;
+static constexpr unsigned kUfsVerifiedCacheRecords = 128;
 struct UfsVerifiedRecordEntry {
   bool valid = false;
   uint64_t record = 0;
@@ -129,6 +129,82 @@ static UfsWindowResult ufsReadVerifiedRecords (Ops &ops, uint64_t absolute, uint
     }
     bool hit = selected != slots;
     if (!hit) {
+      uint64_t lastNeededRecord = (start + count * 512 - 1) / recordBytes;
+      uint64_t neededRecords = lastNeededRecord - record + 1;
+      uint64_t maxBatch = kDataMax / recordBytes;
+      uint64_t maxRun = neededRecords < maxBatch ? neededRecords : maxBatch;
+      uint64_t batch = 1;
+      if (slots > 1 && maxRun > 1) {
+        while (batch < maxRun) {
+          uint64_t nextRec = record + batch;
+          bool nextHit = false;
+          for (unsigned i = 0; i < slots; ++i) {
+            if (cache.entries[i].valid && cache.entries[i].record == nextRec) {
+              nextHit = true;
+              break;
+            }
+          }
+          if (nextHit) break;
+          ++batch;
+        }
+      }
+      if (batch > 1) {
+        if (cache.entries[0].valid) {
+          unsigned removedAge = cache.entries[0].age;
+          cache.entries[0].valid = false;
+          for (unsigned i = 1; i < slots; ++i) {
+            if (cache.entries[i].valid && cache.entries[i].age > removedAge)
+              --cache.entries[i].age;
+          }
+        }
+        uint64_t lastInBatch = record + batch - 1;
+        uint64_t lastRecLen = bytes - lastInBatch * recordBytes;
+        if (lastRecLen > recordBytes) lastRecLen = recordBytes;
+        uint64_t batchBlocks = (batch - 1) * (recordBytes / 4096) + (lastRecLen + 4095) / 4096;
+        cache.stats.readBytes += batchBlocks * 4096;
+        result.status = ops.read (absolute / 4096 + record * (recordBytes / 4096),
+                                  static_cast<uint32_t> (batchBlocks), bounce);
+        if (result.status != kIOReturnSuccess) {
+          ++cache.stats.misses;
+          break;
+        }
+        for (uint64_t b = 0; b < batch; ++b) {
+          uint64_t curRecord = record + b;
+          uint64_t curRecLen = bytes - curRecord * recordBytes;
+          if (curRecLen > recordBytes) curRecLen = recordBytes;
+          uint8_t *src = bounce + b * size_t (recordBytes);
+          ++cache.stats.misses;
+          result.status = ops.verify (curRecord, src, static_cast<size_t> (curRecLen));
+          if (result.status != kIOReturnSuccess) break;
+          unsigned target = 0;
+          if (b > 0) {
+            target = 1;
+            for (unsigned i = 1; i < slots; ++i) {
+              if (!cache.entries[i].valid) { target = i; break; }
+              if (cache.entries[i].age > cache.entries[target].age) target = i;
+            }
+            memcpy (cache.extraBuffer + (target - 1) * size_t (recordBytes), src, static_cast<size_t> (curRecLen));
+          }
+          unsigned previousAge = cache.entries[target].valid ? cache.entries[target].age : kUfsVerifiedCacheRecords;
+          for (unsigned i = 0; i < slots; ++i) {
+            if (i != target && cache.entries[i].valid && cache.entries[i].age < previousAge)
+              ++cache.entries[i].age;
+          }
+          cache.entries[target].record = curRecord;
+          cache.entries[target].valid = true;
+          cache.entries[target].age = 0;
+          uint64_t curOffset = (b == 0) ? recordOffset : 0;
+          uint64_t usable = curRecLen - curOffset;
+          if (usable > remaining) usable = remaining;
+          uint64_t copied = ops.copy (result.done, src + curOffset, usable);
+          if (copied > usable) { result.status = kIOReturnIOError; break; }
+          result.done += copied;
+          if (copied != usable) { result.status = kIOReturnIOError; break; }
+          remaining -= usable;
+        }
+        if (result.status != kIOReturnSuccess) break;
+        continue;
+      }
       selected = 0;
       for (unsigned i = 0; i < slots; ++i) {
         if (!cache.entries[i].valid) { selected = i; break; }

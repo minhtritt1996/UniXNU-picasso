@@ -36,7 +36,7 @@ extern void thread_set_thread_name(thread_t thread, const char *name);
 #define HEARD_MOST      128
 #define CHANNELS_MOST   96
 #define REJOIN_MOST     20          /* involuntary losses answered before the standing network is left alone */
-#define SCAN_CACHE_FRESH_NS (10ull * NSEC_PER_SEC)  /* as long as wifid's own repeated scans are throttled for */
+#define SCAN_CACHE_FRESH_NS (60ull * NSEC_PER_SEC)  /* keep UI scans off the radio; wifid asks overlapping scans continuously */
 #define SCAN_CACHE_EVENT_MS 10                      /* long enough for the scan ioctl to return first */
 
 static uint64_t

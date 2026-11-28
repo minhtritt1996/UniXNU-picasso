@@ -7,7 +7,7 @@ cd "$root"
 export UNIXNU_OUT="$root/out" UNIXNU_DEVICE="$root"
 export PATH="/opt/unixnu-linux/bin:/opt/unixnu-linux/llvm/bin:$PATH"
 work=out/picasso
-raphael="$root/prebuilt/libRaphaelWifi.a"
+raphael="$root/prebuilt/libRaphaelWifi.o"
 ath10k="$root/wifi-ath10k/prebuilt/ath10k.o"
 export NOVATEK_TOUCH_FW="${NOVATEK_TOUCH_FW:-$root/$work/novatek/firmware.bin}"
 export ADRENO620_FW_DIR="${ADRENO620_FW_DIR:-$root/$work/gpu-firmware}"

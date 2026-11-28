@@ -2,11 +2,13 @@
 #include <IOKit/IOCPU.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include "ArmCpuTimer.h"
+#include "ArmCpuSpi.h"
 
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
 // not exported to IOKit; the IRQ path calls the real kernel implementation.
@@ -202,6 +204,22 @@ struct ArmCpuSpi {uint32_t id; void (*handler) (void *); void *context; volatile
 static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
 static volatile uint32_t gSpiUsed = 0;
 static uint64_t gBootAffinity = 0;
+
+// Registration is a thread-context operation; IRQ dispatch only reads the
+// immutable entries published by gSpiUsed and never takes this lock.
+static IOLock *gSpiRegistrationLock;
+static IOLock *spiRegistrationLock (void)
+{
+  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
+  if (lock != nullptr) { return lock; }
+  IOLock *candidate = IOLockAlloc ();
+  if (candidate == nullptr) { return nullptr; }
+  if (!__atomic_compare_exchange_n (&gSpiRegistrationLock, &lock, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    IOLockFree (candidate); return lock;
+  }
+  return candidate;
+}
+
 extern "C" {
 volatile uint64_t armcpu_spi_unhandled = 0;
 volatile uint32_t armcpu_spi_unhandled_id = 0;
@@ -400,7 +418,7 @@ void ArmCpu::enableGic (void)
     armcpu_gic_boot[6] = static_cast<uint32_t> (ig);
     armcpu_gic_boot[7] = static_cast<uint32_t> (sre);
   }
-  armcpu_gic_ready = 1;
+  __atomic_store_n (&armcpu_gic_ready, 1U, __ATOMIC_RELEASE);
 }
 
 
@@ -893,10 +911,10 @@ const OSSymbol *ArmCpu::getCPUName (void)
 }
 
 // Readback after configuration: bit 0 group 1, bit 1 enabled, bit 2 edge, bits 8..15 priority; IROUTER separately.
-extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+static IOReturn spiAttachUnlocked (uint32_t intid, bool edge, void (*handler) (void *), void *context,
                                        uint32_t *readback, uint64_t *router)
 {
-  if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
+  if (__atomic_load_n (&armcpu_gic_ready, __ATOMIC_ACQUIRE) == 0 || gDist == 0 || handler == nullptr) { return kIOReturnNotReady; }
   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
   if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
@@ -917,11 +935,38 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler
   __asm__ volatile ("dsb sy" ::: "memory");
   write32 (gDist, 0x100 + word, bit); // ISENABLER
   if (readback != nullptr) {
-    *readback = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
+    const uint32_t raw = ((read32 (gDist, 0x80 + word) & bit) ? 1U : 0U) | ((read32 (gDist, 0x100 + word) & bit) ? 2U : 0U) |
                 (((read32 (gDist, cfg) >> shift) & 1U) << 2) |
                 (static_cast<uint32_t> (*reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid)) << 8);
+    *readback = ArmCpuSpiReadbackView (raw, read32 (gDist, 4));
   }
   if (router != nullptr) { *router = *reinterpret_cast<volatile uint64_t *> (gDist + gicdRouterOffset (intid)); }
+  return kIOReturnSuccess;
+}
+
+// Serialize both slot publication and GIC register read-modify-write updates.
+extern "C" IOReturn armcpu_spi_attach (uint32_t intid, bool edge, void (*handler) (void *), void *context,
+                                       uint32_t *readback, uint64_t *router)
+{
+  IOLock *lock = spiRegistrationLock ();
+  if (lock == nullptr) { return kIOReturnNoResources; }
+  IOLockLock (lock);
+  IOReturn result = spiAttachUnlocked (intid, edge, handler, context, readback, router);
+  IOLockUnlock (lock); return result;
+}
+
+// Mask only an attached SPI. W1S/W1C avoids read-modify-write races with
+// other interrupt owners; usable by a hard IRQ and its deferred executor.
+extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
+{
+  if (!__atomic_load_n (&armcpu_gic_ready, __ATOMIC_ACQUIRE) || !gDist) return kIOReturnNotReady;
+  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+  bool attached = false;
+  for (uint32_t slot = 0; slot < used; ++slot)
+    if (gSpi[slot].id == intid) { attached = true; break; }
+  if (!attached || intid < 32 || intid >= 1020) return kIOReturnBadArgument;
+  write32 (gDist, (masked ? 0x180 : 0x100) + (intid / 32) * 4, 1U << (intid % 32));
+  __asm__ volatile ("dsb sy" ::: "memory");
   return kIOReturnSuccess;
 }
 

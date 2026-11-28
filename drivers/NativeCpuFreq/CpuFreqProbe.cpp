@@ -237,6 +237,10 @@ void governorThread(void *, wait_result_t) {
     bool ready[3] = {};
     uint64_t boostAbs = 0, boostEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gBoostMs * 1000000, &boostAbs);
+    const uint64_t bootStart = lastT;
+    uint64_t bootBoostAbs = 0;
+    nanoseconds_to_absolutetime(45000000000ull, &bootBoostAbs);
+    bool bootBoosting = bootBoostAbs != 0;
     uint32_t touches = &native_hid_input_events ? native_hid_input_events[6] : 0;
     uint64_t frameAbs = 0, frameEnd = 0;
     nanoseconds_to_absolutetime((uint64_t)gFrameMs * 1000000, &frameAbs);
@@ -275,7 +279,8 @@ void governorThread(void *, wait_result_t) {
         }
         const bool framing = t < frameEnd;
         if (framing) native_cpufreq_frame[1] = native_cpufreq_frame[1] + 1;
-        const bool boost = t < boostEnd;
+        if (bootBoosting && t - bootStart >= bootBoostAbs) bootBoosting = false;
+        const bool boost = bootBoosting || t < boostEnd;
         uint64_t busy[3] = {};   // per mille of the busiest CPU
         for (unsigned c = 0; c < kCpus; ++c) {
             const uint64_t idle = sheng_cpu_idle_mach((int)c), di = idle - lastIdle[c];

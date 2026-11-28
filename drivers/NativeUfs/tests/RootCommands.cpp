@@ -4,6 +4,7 @@
 #include <array>
 #include <algorithm>
 #include <string>
+#include <vector>
 enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow,
   Oversize, SenseLength, CheckCondition, Timeout, BusyTimeout, Fatal, Stop, Start, HighBase,
   BoundaryComplete, BoundaryFatal, BoundaryExpired,
@@ -215,8 +216,8 @@ static void checkDeadlineRead()
     reset(); assert(ufs_test_nop()==kIOReturnSuccess);
     const unsigned priorAcquires=acquires;
     fault=next;
-    std::array<uint8_t,kDataMax> out; out.fill(0xa5);
-    const IOReturn result=ufs_test_read(0,0x2d6460,32,out.data());
+    std::vector<uint8_t> out(kDataMax, 0xa5);
+    const IOReturn result=ufs_test_read(0,0x2d6460,kDataMax/4096,out.data());
     const bool timeout=next==Fault::ClockBusy || next==Fault::ClockUnaccepted;
     assert(result==(next==Fault::ClockComplete ? kIOReturnSuccess :
                     timeout ? kIOReturnTimeout : kIOReturnIOError));
@@ -432,6 +433,23 @@ int main(int argc, char **argv)
   assert(std::all_of(out.begin(),out.end(),[](uint8_t x){return x==0x7b;}));
   assert(*reinterpret_cast<uint32_t *>(device.data()+20)==8);
   assert(*reinterpret_cast<uint32_t *>(device.data()+4096+1024+4)==8);
+  {
+    std::vector<uint8_t> big(kDataMax, 0xa5);
+    assert(ufs_test_read(0,1,kDataMax/4096,big.data())==0);
+    assert(std::all_of(big.begin(),big.end(),[](uint8_t x){return x==0x7b;}));
+    constexpr uint32_t prdtCount = (kDataMax + 262143U) / 262144U;
+    const uint32_t *utrd = reinterpret_cast<const uint32_t *>(device.data());
+    assert(utrd[7] == (prdtCount | ((kPrdtOffset >> 2) << 16)));
+    const uint32_t *prd = reinterpret_cast<const uint32_t *>(device.data() + kUcdOffset + kPrdtOffset);
+    for (uint32_t i = 0; i < prdtCount; ++i) {
+      uint64_t addr = gHost.phys + kDataOffset + static_cast<uint64_t>(i) * 262144U;
+      uint32_t chunk = (i + 1 < prdtCount) ? 262144U : (kDataMax - i * 262144U);
+      assert(prd[i * 4 + 0] == static_cast<uint32_t>(addr));
+      assert(prd[i * 4 + 1] == static_cast<uint32_t>(addr >> 32));
+      assert(prd[i * 4 + 2] == 0);
+      assert(prd[i * 4 + 3] == chunk - 1U);
+    }
+  }
   assert(ufs_test_read(0,0xffffffffULL,1,out.data())==0); // Last READ(10) LBA is valid.
   auto oldWrites=writes;
   assert(ufs_test_read(0,0xffffffffULL,2,out.data())==kIOReturnBadArgument && writes==oldWrites);

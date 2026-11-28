@@ -85,6 +85,7 @@ void ufs_test_reset(Callback cb, uint64_t physical) {
   gRootReadTraceCount=0;
   gStoreOpen=gLogOpen=gAuxOpen=false;
   gStoreFirst=gStoreBlocks=gLogFirst=gLogBlocks=gAuxFirst=gAuxBlocks=0;
+  gHostDataDirty=false;
 #ifdef NATIVE_UFS_TEST_TRACE
   traceCalls=0;
 #endif

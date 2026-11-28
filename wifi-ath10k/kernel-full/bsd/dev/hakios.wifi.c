@@ -134,7 +134,7 @@
  *   wifi_ba=1          block ack: the access point's requests to send aggregates are answered
  *                      (lx_80211.c); without, the link carries about a fifth; wifi=1 stands for it
  *   wifi_wide=1        the channel as wide as the access point offers (40 or 80 MHz) instead of
- *                      20 MHz; wifi=1 stands for it
+ *                      20 MHz; experimental: authentication on this phone is proved at 20 MHz
  *   wifi_lx_step=MS    the driver's start says each stub it comes to and waits MS there: for
  *                      a run that ends without a word (follow it with XL_FOLLOW=2)
  *   wifi_lx=1          step 15 is ath11k's own instead of the stand-in (hakios.lx.c), with
@@ -182,6 +182,8 @@ extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
 extern void loader_return(void);
 extern kern_return_t thread_terminate(thread_t thread);
+extern int picasso_rpmh_active_write(uint32_t address, uint32_t value) __attribute__((weak_import));
+extern bool picasso_bt_rails_retained(void) __attribute__((weak_import));
 
 static LCK_GRP_DECLARE(wifi_lock_group, "hakios-wifi");
 
@@ -357,7 +359,7 @@ hakios_wifi_option(const char *name)
 		const char *name;
 		uint32_t value;
 	} stands_for[] = { { "wifi_lx", 2 }, { "wifi_smmu", 2 }, { "wifi_station", 1 }, { "wifi_keep", 1 }, { "wifi_irq", 1 },
-			   { "wifi_ba", 1 }, { "wifi_wide", 1 } };
+			   { "wifi_ba", 1 } };
 	uint32_t value = 0;
 
 	if (strcmp(name, "wifi_quiet") == 0) {
@@ -1065,6 +1067,23 @@ wifi_rpmh_write(const uint32_t *addresses, const uint32_t *values, unsigned coun
 	uint32_t irq, done = 0;
 	vm_offset_t tcs;
 	if (count == 0 || count > 16) return false;
+	if (!leaving && picasso_rpmh_active_write != NULL) {
+		for (unsigned i = 0; i < count; i++) {
+			int e = 0;
+			for (unsigned retries = 0; ; retries++) {
+				e = picasso_rpmh_active_write(addresses[i], values[i]);
+				if (e != -16 || retries == 20) break;
+				sleep_us(10000);
+			}
+			if (e != 0) {
+				printf("wifi: RPMh shared %u/%u addr=%#x val=%#x error=%d\n",
+				    i, count, addresses[i], values[i], e);
+				return false;
+			}
+		}
+		printf("wifi: RPMh shared %u commands accepted\n", count);
+		return true;
+	}
 	uint32_t all = (1u << count) - 1;
 	need(&rsc);
 	/* shortcut: step-mode only uses TCS1; serialize with camera before enabling a concurrent full driver. */
@@ -1915,7 +1934,7 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
 	hold(true);
-	for (int i = 0; i < 100; i++) {
+	for (int i = 0; i < 100000; i++) {
 		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;
@@ -1929,7 +1948,7 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 		session = x6;
 		if (x0 != SCM_INTERRUPTED) {
-			printf("wifi: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
+			printf("wifi: %u: TrustZone returns %d, answer %#llx (resumes=%d)\n", step, (int32_t)x0, x1, i);
 			*answer = x1;
 			return (int32_t)x0;
 		}
@@ -3089,6 +3108,7 @@ static struct {
 } qrtr_servers[64];
 static uint32_t qrtr_peer;                      /* node 0 is a valid MPSS node */
 static bool qrtr_peer_known;
+static volatile bool qrtr_hello_sent;
 static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos;
 static thread_t link_thread_is;
 
@@ -3165,6 +3185,9 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			break;                                  /* (answered once: two that answer every hello never end) */
 		}
 		error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
+		if (error == 0) {
+			__atomic_store_n(&qrtr_hello_sent, true, __ATOMIC_RELEASE);
+		}
 		printf("wifi: qrtr: HELLO FROM NODE %u; ours to it: %s\n", header->from_node, error == 0 ? "SENT" : "NOT SENT");
 		/* This modem announces only 0x42 and 0x2b on its own: without asking, WLFW (0x45) never
 		 * comes and the driver starts with no 2 GHz band (ENODEV). The loader that brought the
@@ -3488,6 +3511,7 @@ link_stop(void)
 	lck_mtx_lock(&qrtr_lock);
 	bzero(qrtr_servers, sizeof(qrtr_servers));
 	qrtr_peer = 0; qrtr_peer_known = false;
+	__atomic_store_n(&qrtr_hello_sent, false, __ATOMIC_RELEASE);
 	lck_mtx_unlock(&qrtr_lock);
 }
 
@@ -3553,6 +3577,7 @@ step_link(void)
 	glink.trace = 60;
 	glink.up = true;
 	qrtr_hellos = qrtr_in = qrtr_out = 0;
+	__atomic_store_n(&qrtr_hello_sent, false, __ATOMIC_RELEASE);
 	doorbell.since = began = now_us();
 	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
 	lck_mtx_unlock(&glink_lock);
@@ -4401,18 +4426,23 @@ icnss_power(bool on)
 			icnss_rail_address[i] = entry->address;
 		}
 	}
+	bool bt_shared = picasso_bt_rails_retained != NULL && picasso_bt_rails_retained();
 	for (unsigned n = 0; n < 5; n++) {
 		unsigned i = on ? n : 4 - n;
 		uint32_t base = icnss_rail_address[i];
+		if (!on && bt_shared && i >= 1 && i <= 3) {
+			printf("wifi: ICNSS %s shared-bt keep-on\n", names[i]);
+			continue;
+		}
 		if (on) {
 			addresses[count] = base; values[count++] = millivolts[i];
-			addresses[count] = base + 8; values[count++] = i == 3 ? 7 : 4; /* L10C HPM; native defaults for the other rails. */
+			addresses[count] = base + 8; values[count++] = (i == 3 || (bt_shared && (i == 1 || i == 2))) ? 7 : 4; /* L10C HPM; keep shared BT rails HPM. */
 		}
 		addresses[count] = base + 4; values[count++] = on ? 1 : 0;
 		printf("wifi: ICNSS %s %s, %u mV\n", names[i], on ? "on" : "off", millivolts[i]);
 	}
 	icnss_rails_touched = true;
-	bool done = wifi_rpmh_write(addresses, values, count);
+	bool done = count ? wifi_rpmh_write(addresses, values, count) : true;
 	if (!on && done) icnss_rails_touched = false;
 	if (on && done) {
 		/* WCN3998 unlocks CoreSight registers during bring-up; QDSS must remain clocked. */
@@ -4474,20 +4504,16 @@ icnss_memory_stop(void)
 	}
 }
 
-/* Only the observed default board ID is supported here; Xiaomi's CN/GL BDF selection is separate. */
+/* The QMI board ID is 0xff on picasso, but Xiaomi ships per-board BDFs beside
+ * the generic one (notably bdf_g7a.bin/bdf_g7ac.bin).  Accept a bounded modem-FAT
+ * basename so release images can select the RF calibration without rebuilding. */
 static bool
-icnss_board_data(struct hakios_qrtr_port *port)
+icnss_bdf_download(struct hakios_qrtr_port *port, const char *name, uint8_t type)
 {
 	uint64_t size = 0;
-	char name[32] = { 0 };
-	/* Xiaomi selects F11 CN/GL using Android's hwversion/hwc, independently of the QMI board ID. */
-	if (!PE_parse_boot_arg_str("wifi_bdf", name, sizeof(name)) ||
-	    (strcmp(name, "bdwlan.bin") && strcmp(name, "bdwlan.b00"))) {
-		printf("wifi: ICNSS requires wifi_bdf=bdwlan.bin (picasso)\n"); return false;
-	}
 	const uint8_t *file = image_file(name, &size);
 	uint8_t *request;
-	bool good = false;
+	bool good = true;
 	if (!file || !size || size > 128 * 1024 || !(request = kalloc_data(6208, Z_WAITOK))) return false;
 	for (uint32_t offset = 0, segment = 0; offset < size; segment++) {
 		uint16_t bytes = (uint16_t)(size - offset > 6144 ? 6144 : size - offset);
@@ -4506,16 +4532,33 @@ icnss_board_data(struct hakios_qrtr_port *port)
 		memcpy(request + used, file + offset, bytes); used += bytes;
 		request[used++] = 0x14; request[used++] = 1; request[used++] = 0;
 		request[used++] = offset + bytes == size;
-		request[used++] = 0x15; request[used++] = 1; request[used++] = 0; request[used++] = 0;
-		if (!icnss_call(port, 0x25, request, (uint16_t)used)) goto out;
+		request[used++] = 0x15; request[used++] = 1; request[used++] = 0; request[used++] = type;
+		if (!icnss_call(port, 0x25, request, (uint16_t)used)) { good = false; goto out; }
 		offset += bytes;
 	}
-	printf("wifi: ICNSS board data %s accepted: %llu bytes\n", name, size);
-	const uint8_t calibration[] = { 1, 1, 0, 0, 0x11, 1, 0, 0 };
-	good = icnss_call(port, 0x26, calibration, sizeof(calibration));
+	printf("wifi: ICNSS BDF %s type %u accepted: %llu bytes\n", name, type, size);
 out:
 	kfree_data(request, 6208);
 	return good;
+}
+
+static bool
+icnss_board_data(struct hakios_qrtr_port *port)
+{
+	char name[32] = { 0 };
+	bool valid = true;
+	if (!PE_parse_boot_arg_str("wifi_bdf", name, sizeof(name)) || !name[0]) valid = false;
+	for (size_t i = 0; valid && name[i]; i++) {
+		char c = name[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		    c == '.' || c == '_' || c == '-')) valid = false;
+	}
+	if (!valid) {
+		printf("wifi: ICNSS requires a modem-FAT BDF basename in wifi_bdf (picasso)\n"); return false;
+	}
+	if (!icnss_bdf_download(port, name, 0)) return false;
+	const uint8_t calibration[] = { 1, 1, 0, 0, 0x11, 1, 0, 0 };
+	return icnss_call(port, 0x26, calibration, sizeof(calibration));
 }
 
 static bool
@@ -4675,7 +4718,8 @@ retry:
 	 * main port's wlfw_receive() never sees the 0x2c and 0x21 indications again, and the
 	 * wait for ready can only run out its thirty seconds. BDF and MAC go through the main
 	 * port, which is already registered. */
-	bool supplied = icnss_call(port, 0x24, NULL, 0) && icnss_default_board() && icnss_board_data(port);
+	bool supplied = icnss_call(port, 0x24, NULL, 0) && icnss_default_board() &&
+	    (!hakios_wifi_option("wifi_regdb") || icnss_bdf_download(port, "regdb.bin", 4)) && icnss_board_data(port);
 	if (!supplied) return false;
 	(void)icnss_mac_address(port);
 	printf("wifi: ICNSS the station address is in; the wait for the firmware's own ready indication begins\n");
@@ -4958,6 +5002,16 @@ step_qrtr(void)
 		return false;
 	}
 	PE_parse_boot_argn("wifi_listen", &seconds, sizeof(seconds));
+	/* Exchange QRTR_HELLO before publishing local services (RMTFS/TFTP/PD mapper);
+	 * MPSS drops or clears NEW_SERVER packets received before our QRTR_HELLO. */
+	{
+		unsigned hello_ms = 0;
+		for (; hello_ms < 5000 && !__atomic_load_n(&qrtr_hello_sent, __ATOMIC_ACQUIRE) && !glink.broken; hello_ms++) {
+			sleep_ms(1);
+		}
+		printf("wifi: %u: QRTR hello %s after %u ms\n", step,
+		    __atomic_load_n(&qrtr_hello_sent, __ATOMIC_ACQUIRE) ? "ready" : "timed out", hello_ms);
+	}
 	if (hakios_is_raphael() && hakios_wifi_option("wifi_diag")) mpss_microdump("before WLAN");
 	if (hakios_is_raphael() && hakios_wifi_option("wifi_ask") && hakios_wifi_option("wifi_diag") && !mpss_diag_start()) return false;
 	if (hakios_is_raphael() && hakios_wifi_option("wifi_ask") && (!mpss_storage_start() || !tftp_start())) {
@@ -5884,6 +5938,11 @@ join_given(uint64_t began)
 	what.ssid_length = (uint8_t)name_length;
 	what.passphrase_length = (uint8_t)passphrase_length;
 	what.security = HAKIOS_STA_WPA2_PSK;
+	uint32_t band = 0;
+	if (PE_parse_boot_argn("wifiband", &band, sizeof(band)) && (band == 2 || band == 5)) {
+		what.band = (uint8_t)band;
+		tell("wifi: only %u GHz access points are candidates for the boot join (wifiband=%u)\n", band == 2 ? 2 : 5, band);
+	}
 	rejoin_cycles = hakios_wifi_option("wifi_rejoin");
 	if (rejoin_cycles != 0) {
 		rejoin_network = what;

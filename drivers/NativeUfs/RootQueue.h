@@ -44,10 +44,16 @@ static bool hostStopQueue (const char **why)
   }
   hostWrite (0x24, 0);
   hostWrite (0x60, 0);
+  hostWrite (0x80, 0);
   NATIVE_UFS_TRACE ("NATIVE_UFS_QUEUE stop_wait=begin\n");
   if (!hostWaitRegister (0x60, 1, 0)) {
     recordTransport (kIOReturnTimeout, 15);
     *why = "request list stop";
+    return false;
+  }
+  if (!hostWaitRegister (0x80, 1, 0)) {
+    recordTransport (kIOReturnTimeout, 15);
+    *why = "task request list stop";
     return false;
   }
   NATIVE_UFS_TRACE ("NATIVE_UFS_QUEUE stop_wait=end\n");
@@ -67,10 +73,21 @@ static bool hostStartQueue (const char **why)
   }
   gRootDiagnostic.isBefore = read32 (gHost.hc, 0x20);
   NATIVE_UFS_TRACE ("NATIVE_UFS_QUEUE start interrupt=%x\n", gRootDiagnostic.isBefore);
+  uint64_t tmPhys = gHost.phys + kTmOffset;
+  hostWrite (0x70, static_cast<uint32_t> (tmPhys));
+  hostWrite (0x74, static_cast<uint32_t> (tmPhys >> 32));
+  if (read32 (gHost.hc, 0x70) != uint32_t (tmPhys) ||
+      read32 (gHost.hc, 0x74) != uint32_t (tmPhys >> 32)) {
+    recordTransport (kIOReturnIOError, 15);
+    *why = "task request list address";
+    return false;
+  }
   hostWrite (0x20, gRootDiagnostic.isBefore);
   hostWrite (0x60, 1);
+  hostWrite (0x80, 1);
   NATIVE_UFS_TRACE ("NATIVE_UFS_QUEUE start_wait=begin\n");
-  if (!hostWaitRegister (0x60, 1, 1) || !hostWaitRegister (0x30, 3, 3)) {
+  if (!hostWaitRegister (0x60, 1, 1) || !hostWaitRegister (0x80, 1, 1) ||
+      !hostWaitRegister (0x30, 7, 7)) {
     recordTransport (kIOReturnTimeout, 15);
     *why = "request list ready";
     return false;

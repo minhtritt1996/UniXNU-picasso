@@ -261,10 +261,160 @@ struct lx_frame {
 };
 
 static bool lx_link_attached;
+static uint8_t lx_net_address[6];
 static LCK_MTX_DECLARE(lx_queue_lock, &lx_lock_group);
 static struct lx_frame *lx_queue;
 static uint32_t lx_queue_in, lx_queue_out;      /* frames put in and taken out, counted from the start */
 static uint64_t lx_queue_dropped;
+
+/* ---- ddump=1: exact DHCP frames, for the configd-vs-kernel-client comparison -------------------------
+ *
+ * DHCP is the one traffic class where a frame that works (configd's, once every boot so far) and one
+ * that never gets an answer (this kernel client's fixed-xid DISCOVER) coexist on the same link.  Log
+ * the exact bytes once per distinct xid/message/direction.  Only frames whose source or destination is
+ * this radio are dumped in full; other stations' DHCP broadcasts are noise here. */
+struct lx_dhcp_frame_info {
+	uint32_t xid;
+	uint16_t length, flags, sport, dport;
+	uint8_t op, msgtype;
+	uint8_t dst[6], src[6], chaddr[6];
+	uint8_t ip_src[4], ip_dst[4];
+};
+
+static bool
+lx_dhcp_parse(const uint8_t *frame, unsigned long length, struct lx_dhcp_frame_info *info)
+{
+	const uint8_t *ip, *udp, *bootp;
+	unsigned ip_hlen, udp_len, bootp_len, at;
+
+	bzero(info, sizeof(*info));
+	if (length < 14 + 20 + 8 + 240 || frame[12] != 0x08 || frame[13] != 0x00) {
+		return false;
+	}
+	ip = frame + 14;
+	if ((ip[0] >> 4) != 4 || ip[9] != 17) {
+		return false;
+	}
+	ip_hlen = (ip[0] & 0x0f) * 4;
+	if (ip_hlen < 20 || length < 14 + ip_hlen + 8 + 240) {
+		return false;
+	}
+	udp = ip + ip_hlen;
+	info->sport = (uint16_t)(udp[0] << 8 | udp[1]);
+	info->dport = (uint16_t)(udp[2] << 8 | udp[3]);
+	if (!((info->sport == 68 && info->dport == 67) || (info->sport == 67 && info->dport == 68))) {
+		return false;
+	}
+	udp_len = (uint16_t)(udp[4] << 8 | udp[5]);
+	if (udp_len < 8 + 240 || 14 + ip_hlen + udp_len > length) {
+		return false;
+	}
+	bootp = udp + 8;
+	bootp_len = udp_len - 8;
+	if (bootp[236] != 0x63 || bootp[237] != 0x82 || bootp[238] != 0x53 || bootp[239] != 0x63) {
+		return false;
+	}
+	info->length = (uint16_t)length;
+	info->op = bootp[0];
+	info->xid = (uint32_t)bootp[4] << 24 | (uint32_t)bootp[5] << 16 | (uint32_t)bootp[6] << 8 | bootp[7];
+	info->flags = (uint16_t)(bootp[10] << 8 | bootp[11]);
+	memcpy(info->dst, frame, 6);
+	memcpy(info->src, frame + 6, 6);
+	memcpy(info->chaddr, bootp + 28, 6);
+	memcpy(info->ip_src, ip + 12, 4);
+	memcpy(info->ip_dst, ip + 16, 4);
+	for (at = 240; at < bootp_len;) {
+		uint8_t tag = bootp[at++];
+
+		if (tag == 0) {
+			continue;
+		}
+		if (tag == 255 || at >= bootp_len) {
+			break;
+		}
+		if (tag == 53 && at + 1 < bootp_len && bootp[at] >= 1) {
+			info->msgtype = bootp[at + 1];
+		}
+		at += bootp[at];
+	}
+	return true;
+}
+
+struct lx_dhcp_dump_seen {
+	bool used;
+	uint32_t xid;
+	uint16_t length;
+	uint8_t op, msgtype, src[6];
+};
+
+static struct lx_dhcp_dump_seen lx_dhcp_dump_seen[2][16];
+
+static bool
+lx_dhcp_dump_wanted(void)
+{
+	static int wanted = -1;
+
+	if (wanted < 0) {
+		wanted = lx_os_option("ddump") != 0;
+	}
+	return wanted != 0;
+}
+
+static void
+lx_dhcp_dump(const char *way, unsigned which, const uint8_t *frame, unsigned long length)
+{
+	struct lx_dhcp_frame_info info;
+	struct lx_dhcp_dump_seen *slot = NULL;
+	unsigned i, at;
+	bool ours;
+
+	if (!lx_dhcp_dump_wanted() || !lx_dhcp_parse(frame, length, &info)) {
+		return;
+	}
+	ours = memcmp(info.src, lx_net_address, 6) == 0 || memcmp(info.dst, lx_net_address, 6) == 0;
+	if (!ours) {
+		return;
+	}
+	for (i = 0; i < sizeof(lx_dhcp_dump_seen[which]) / sizeof(lx_dhcp_dump_seen[which][0]); i++) {
+		struct lx_dhcp_dump_seen *seen = &lx_dhcp_dump_seen[which][i];
+
+		if (seen->used && seen->xid == info.xid && seen->length == info.length && seen->op == info.op &&
+		    seen->msgtype == info.msgtype && memcmp(seen->src, info.src, 6) == 0) {
+			return;
+		}
+		if (!seen->used && slot == NULL) {
+			slot = seen;
+		}
+	}
+	if (slot == NULL) {
+		return;
+	}
+	slot->used = true;
+	slot->xid = info.xid;
+	slot->length = info.length;
+	slot->op = info.op;
+	slot->msgtype = info.msgtype;
+	memcpy(slot->src, info.src, 6);
+	say("lx: DDHCP %s xid=%08x op=%u mt=%u len=%u src=%02x:%02x:%02x:%02x:%02x:%02x dst=%02x:%02x:%02x:%02x:%02x:%02x "
+	    "ip=%u.%u.%u.%u:%u>%u.%u.%u.%u:%u flags=%04x chaddr=%02x:%02x:%02x:%02x:%02x:%02x\n",
+	    way, info.xid, info.op, info.msgtype, info.length,
+	    info.src[0], info.src[1], info.src[2], info.src[3], info.src[4], info.src[5],
+	    info.dst[0], info.dst[1], info.dst[2], info.dst[3], info.dst[4], info.dst[5],
+	    info.ip_src[0], info.ip_src[1], info.ip_src[2], info.ip_src[3], info.sport,
+	    info.ip_dst[0], info.ip_dst[1], info.ip_dst[2], info.ip_dst[3], info.dport,
+	    info.flags, info.chaddr[0], info.chaddr[1], info.chaddr[2], info.chaddr[3], info.chaddr[4], info.chaddr[5]);
+	for (at = 0; at < length; at += 32) {
+		char line[160];
+		unsigned n = length - at < 32 ? (unsigned)(length - at) : 32;
+		unsigned used = 0;
+
+		used += snprintf(line + used, sizeof(line) - used, "lx: DDHEX %s xid=%08x @%03x:", way, info.xid, at);
+		for (i = 0; i < n && used + 4 < sizeof(line); i++) {
+			used += snprintf(line + used, sizeof(line) - used, " %02x", frame[at + i]);
+		}
+		say("%s\n", line);
+	}
+}
 
 static void
 lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
@@ -302,6 +452,7 @@ lx_link_transmit(mbuf_t packet, size_t length)
 		return false;
 	}
 	frame->length = (uint16_t)length;
+	lx_dhcp_dump("tx", 0, frame->bytes, length);
 	lx_queue_in++;
 	lck_mtx_unlock(&lx_queue_lock);
 	thread_wakeup((event_t)&lx_queue_in);
@@ -330,6 +481,7 @@ lx_os_net_attach(const unsigned char *address)
 	thread_set_thread_name(thread, "wifi-send");
 	thread_deallocate(thread);
 	memcpy(lx_link.address, address, sizeof(lx_link.address));
+	memcpy(lx_net_address, address, sizeof(lx_net_address));
 	lx_link_attached = hakios_net_attach(&lx_link);
 	say("lx: %s\n", lx_link_attached ? "the radio is the link behind en0" : "EN0 HAS A LINK ALREADY: the radio's frames go "
 	    "nowhere");
@@ -362,6 +514,7 @@ void
 lx_os_net_input(const unsigned char *frame, unsigned long length)
 {
 	if (lx_link_attached && length <= HAKIOS_NET_FRAME_MAX) {
+		lx_dhcp_dump("rx", 1, frame, length);
 		hakios_net_input(frame, length);
 	}
 }

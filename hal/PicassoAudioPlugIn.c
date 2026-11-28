@@ -53,6 +53,7 @@ static uint64_t gTapReads,gTapMissing;
 static uint64_t gSent,gMissing,gReservedEnd;
 static uint32_t gCalls,gPropertyNotes;
 static bool gStreamActive=true;
+static bool gFirstWriteNoted;
 enum {kMicRingFrames=65536,kMicSafety=4096,kMicZeroPeriod=4096};
 static struct {
     int16_t pcm[kMicRingFrames];uint64_t tag[kMicRingFrames];
@@ -506,6 +507,7 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
 // Exact keys retain input/output scope and distinguish Has/Size/Get/Set. A hash
 // bit previously hid unrelated selectors and merged all three query operations.
 static void propertyNote(AudioObjectID o,const AudioObjectPropertyAddress *a,unsigned operation,OSStatus rc){
+    return;
     if(!gConnect || gPropertyNotes>=128)return;
     for(unsigned i=0;i<gPropertyNotes;++i){
         if(gPropertySeen[i].object==o && gPropertySeen[i].address.mSelector==a->mSelector &&
@@ -679,7 +681,7 @@ static kern_return_t waitRunning(void){
 }
 static OSStatus StartIO(AudioServerPlugInDriverRef d,AudioObjectID o,UInt32 client){
     (void)d;if(o==kMicDevice)return micStart(client);if(o!=kDevice||client==UINT32_MAX)return kAudioHardwareBadObjectError;
-    pthread_mutex_lock(&gLock);unsigned slot=32;
+    pthread_mutex_lock(&gLock);note(8,0,2,o);unsigned slot=32;
     for(unsigned i=0;i<32;i++){if(gClients[i]==client+1){pthread_mutex_unlock(&gLock);return 0;}if(!gClients[i])slot=i;}
     if(slot==32||gStop||(gIoUsers&&gFault)){pthread_mutex_unlock(&gLock);return kAudioHardwareIllegalOperationError;}
     if(!gIoUsers){
@@ -693,7 +695,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d,AudioObjectID o,UInt32 clie
         note(2,0,5,(unsigned)((mach_absolute_time()-start)/(gHostTicksPerFrame*48)));
         memset(&gTap,0,sizeof gTap);gTapReads=gTapMissing=0;
         gTimingCount=gTimingFlushed=gLastFrames=0;
-        memset(&gMix,0,sizeof gMix);gSent=gMissing=gReservedEnd=gCalls=0;gFault=0;gOrigin=mach_absolute_time();++gSeed;
+        memset(&gMix,0,sizeof gMix);gSent=gMissing=gReservedEnd=gCalls=0;gFault=0;gFirstWriteNoted=false;gOrigin=mach_absolute_time();++gSeed;
         int e=pthread_create(&gThread,NULL,worker,NULL);if(e){(void)method(PicassoAudioCancel,NULL,0,NULL,NULL);pthread_mutex_unlock(&gLock);return kAudioHardwareUnspecifiedError;}
         gThreadLive=true;note(2,0,1,0);
     }
@@ -744,6 +746,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d,AudioObjectID o,Audio
         pthread_mutex_unlock(&gLock);return 0;
     }
     if(!gStreamActive){pthread_mutex_unlock(&gLock);return 0;}
+    if(!gFirstWriteNoted){gFirstWriteNoted=true;note(8,0,3,frames);}
     int rc=picasso_mix_add(&gMix,gReservedEnd?gReservedEnd:gSent,(uint64_t)t,frames,main,gain());++gCalls;
     captureTiming(frames,info,rc);pthread_mutex_unlock(&gLock);
     return rc?kAudioHardwareIllegalOperationError:0;

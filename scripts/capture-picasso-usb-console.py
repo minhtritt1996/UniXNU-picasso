@@ -94,11 +94,15 @@ def main():
                 if current_port is None:
                     wait_deadline = time.monotonic() + args.wait if log.tell() == 0 else None
                     while current_port is None:
-                        ports = serial_ports()
-                        if len(ports) == 1:
-                            current_port = ports[0]
-                        elif len(ports) > 1:
-                            parser.error('Multiple USB modems found; choose one with --port')
+                        if args.port:
+                            if os.path.exists(args.port):
+                                current_port = args.port
+                        else:
+                            ports = serial_ports()
+                            if len(ports) == 1:
+                                current_port = ports[0]
+                            elif len(ports) > 1:
+                                parser.error('Multiple USB modems found; choose one with --port')
                         now = time.monotonic()
                         if deadline is not None and now >= deadline:
                             break

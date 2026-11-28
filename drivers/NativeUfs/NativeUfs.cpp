@@ -1793,7 +1793,7 @@ bool NativeUfsBlock::configureVerification ()
   memcpy (verified.volume_uuid, manifest + 40, sizeof (verified.volume_uuid));
   memcpy (verified.image_sha256, manifest + 56, sizeof (verified.image_sha256));
   verifiedRecordBytes = kEmbeddedAuthRecordBytes;
-  constexpr size_t cacheBytes = (kUfsVerifiedCacheRecords - 1) * kDataMax;
+  constexpr size_t cacheBytes = (kUfsVerifiedCacheRecords - 1) * kEmbeddedAuthRecordBytes;
   verifiedCacheStorage = static_cast<uint8_t *> (IOMalloc (cacheBytes));
   if (verifiedCacheStorage) {
     verifiedCache.extraBuffer = verifiedCacheStorage;
@@ -2240,7 +2240,7 @@ void NativeUfsBlock::free ()
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
   verifiedCache = {};
   if (verifiedCacheStorage) {
-    IOFree (verifiedCacheStorage, (kUfsVerifiedCacheRecords - 1) * kDataMax);
+    IOFree (verifiedCacheStorage, (kUfsVerifiedCacheRecords - 1) * kEmbeddedAuthRecordBytes);
     verifiedCacheStorage = nullptr;
   }
   if (verifiedStorage) {

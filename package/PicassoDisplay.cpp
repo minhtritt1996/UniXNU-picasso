@@ -20,6 +20,7 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include "PicassoGop.h"
+#include "PicassoBluetoothBoard.h"
 
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
@@ -398,6 +399,7 @@ extern "C" void native_legacy_display_late_probe(void) {
     picasso_power_start();
     picasso_network_stack_start();
     picasso_keystore_probe();
+    picasso_bluetooth_probe();
     IOService *display = pendingDisplay;
     if (!display) return;
     pendingDisplay = nullptr;

@@ -99,7 +99,9 @@ struct lx_radio {
 	unsigned frames, others;		/* received in all, and of them neither beacon nor probe response */
 	unsigned heard_count, heard_lost;
 	struct lx_heard heard[HEARD_MOST];
-	uint8_t want[32], want_length;		/* the name of the network that is wanted ... */
+	uint8_t want[32], want_length, want_band;	/* the name of the network that is wanted ... */
+	uint8_t want_channel;			/* optional exact channel for a controlled join test (wchan=N) */
+	uint16_t want_frequency;			/* MHz of that channel */
 	unsigned width;				/* MHz of the channel joined: 20, or with wifi_wide=1 what the access point offers */
 	struct lx_target target;		/* ... and the best of it */
 
@@ -134,6 +136,8 @@ struct lx_radio {
 	} ba[8];
 	unsigned ba_sessions, ba_refused;
 	struct ieee80211_key_conf *pairwise_key, *group_key;
+	bool native_wifi;			/* wifin=1: native 802.11 TX instead of Ethernet encap offload */
+	unsigned diag_sz[6], diag_interesting;
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;
 	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
@@ -578,8 +582,10 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 
 	lx_os_lock();
 	if (name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
-	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found || signal > radio->target.signal) &&
-	    length - 36 <= ELEMENTS_MOST && radio->sta == NULL) {
+	    memcmp(name + 2, radio->want, radio->want_length) == 0 &&
+	    (radio->want_band == 0 || (radio->want_band == 2 && frequency < 3000) || (radio->want_band == 5 && frequency >= 5000)) &&
+	    (radio->want_frequency == 0 || frequency == radio->want_frequency) &&
+	    (!radio->target.found || signal > radio->target.signal) && length - 36 <= ELEMENTS_MOST && radio->sta == NULL) {
 		radio->target.found = true;
 		memcpy(radio->target.address, frame + 16, ETH_ALEN);
 		radio->target.frequency = (uint16_t)frequency;
@@ -681,10 +687,12 @@ say_heard(struct lx_radio *radio)
 		/* (the network that is wanted is the user's own: its name is not said even here) */
 		wanted = radio->want_length != 0 && network->name_length == radio->want_length &&
 		    memcmp(network->name, radio->want, radio->want_length) == 0;
-		printf("lx: heard: channel %3u (%u MHz) %4d dBm  %02x:%02x:%02x:%02x:%02x:%02x  %s, %u times  \"%s\"\n", channel,
-		    network->frequency, network->signal, network->sender[0], network->sender[1], network->sender[2], network->sender[3],
-		    network->sender[4], network->sender[5], !(network->capability & 0x10) ? "open" : network->protected ? "RSN" :
-		    "protected", network->times, wanted ? "(the network that is wanted)" : name);
+		if (!radio->want_channel) {
+			printf("lx: heard: channel %3u (%u MHz) %4d dBm  %02x:%02x:%02x:%02x:%02x:%02x  %s, %u times  \"%s\"\n", channel,
+			    network->frequency, network->signal, network->sender[0], network->sender[1], network->sender[2], network->sender[3],
+			    network->sender[4], network->sender[5], !(network->capability & 0x10) ? "open" : network->protected ? "RSN" :
+			    "protected", network->times, wanted ? "(the network that is wanted)" : name);
+		}
 	}
 	for (unsigned channel = 0; channel < nitems(on_channel); channel++) {
 		if (on_channel[channel] != 0) {
@@ -742,20 +750,55 @@ management(struct lx_radio *radio, uint8_t *frame, unsigned kind)
 	return (frame + 24);
 }
 
-/* An Ethernet frame, through the driver's data path: the firmware makes 802.11 of it, and ciphers it once there is a key. */
+/* An Ethernet frame through the data path.  The default is the driver's Ethernet-encap
+ * offload path, the one the txpower breakthrough used.  With wifin=1 lx instead hands ath10k
+ * a QoS 802.11 frame; ath10k strips the QoS field, keeps TID 0 in the HTT descriptor, and the
+ * firmware supplies CCMP IV/encryption.  Keeping both behind one boot-arg lets the ARP probe
+ * below separate pairwise-unicast from group-broadcast behavior on identical key code. */
 static bool
 ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 {
 	struct sk_buff *skb;
+	struct ieee80211_tx_info *info;
+	struct ieee80211_key_conf *key;
 	uint8_t *bytes;
 
-	if (radio->vif == NULL || radio->sta == NULL || (skb = frame_new(radio, length, &bytes)) == NULL) {
+	if (length < 14 || radio->vif == NULL || radio->sta == NULL) {
 		radio->sent_lost++;
 		return (false);
 	}
-	memcpy(bytes, frame, length);
-	IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
-	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
+	key = frame[0] & 1 ? radio->group_key : radio->pairwise_key;
+	if (!radio->native_wifi) {
+		if ((skb = frame_new(radio, length, &bytes)) == NULL) {
+			radio->sent_lost++;
+			return (false);
+		}
+		memcpy(bytes, frame, length);
+		info = IEEE80211_SKB_CB(skb);
+		info->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
+		info->control.hw_key = key;
+	} else {
+		if ((skb = frame_new(radio, length + 20, &bytes)) == NULL) {
+			radio->sent_lost++;
+			return (false);
+		}
+		bzero(bytes, 34);
+		bytes[0] = 0x88;				/* QoS data; ath10k strips the QoS field but keeps TID 0 */
+		bytes[1] = 0x01;				/* ToDS */
+		if (key != NULL)
+			bytes[1] |= 0x40;			/* Protected: firmware encrypts and inserts the CCMP IV */
+		memcpy(bytes + 4, radio->target.address, ETH_ALEN);	/* addr1: AP */
+		memcpy(bytes + 10, radio->vif->addr, ETH_ALEN);		/* addr2: us */
+		memcpy(bytes + 16, frame, ETH_ALEN);			/* addr3: final destination */
+		bytes[26] = bytes[27] = 0xaa;
+		bytes[28] = 0x03;
+		bytes[32] = frame[12];
+		bytes[33] = frame[13];
+		memcpy(bytes + 34, frame + 14, length - 14);
+		info = IEEE80211_SKB_CB(skb);
+		info->flags |= IEEE80211_TX_CTL_ASSIGN_SEQ | IEEE80211_TX_CTL_FIRST_FRAGMENT;
+		info->control.hw_key = key;
+	}
 	radio->sent++;
 	frame_send(radio, skb);
 	return (true);
@@ -842,7 +885,33 @@ ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
 			station_done(&radio->gate);
 		}
 	} else if (radio->joined && skb->len >= 14) {
-		*(skb->data[0] & 1 ? &radio->received_group : &radio->received) += 1;
+		uint8_t *d = skb->data;
+		bool ours = !(d[0] & 1) && radio->vif != NULL && !memcmp(d, radio->vif->addr, ETH_ALEN);
+		bool arp_reply = false, dhcp_reply = false;
+
+		*(d[0] & 1 ? &radio->received_group : &radio->received) += 1;
+		if (skb->len >= 42 && d[12] == 0x08 && d[13] == 0x06 && d[20] == 0 && d[21] == 2) {
+			arp_reply = true;
+			if (!memcmp(d + 32, radio->vif->addr, ETH_ALEN) && d[38] == 10 && d[39] == 14 && d[40] == 43 &&
+			    d[41] >= 221 && d[41] <= 226) {
+				radio->diag_sz[d[41] - 221]++;
+			}
+		}
+		if (skb->len >= 14 + 20 + 8 + 8 && d[12] == 0x08 && d[13] == 0x00 && d[23] == 17) {
+			unsigned iph = (d[14] & 15) * 4, udp = 14 + iph;
+			if (skb->len >= udp + 16 && d[udp] == 0 && (d[udp + 1] == 67 || d[udp + 1] == 68) && d[udp + 8] == 2)
+				dhcp_reply = true;
+		}
+		if ((ours || arp_reply || dhcp_reply) && radio->diag_interesting++ < 32) {
+			printf("lx: DIAGRX len=%u ours=%u arp2=%u dhcp2=%u dst=%02x:%02x:%02x:%02x:%02x:%02x src=%02x:%02x:%02x:%02x:%02x:%02x type=%02x%02x%s\n",
+			    skb->len, ours, arp_reply, dhcp_reply, d[0], d[1], d[2], d[3], d[4], d[5],
+			    d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13],
+			    arp_reply && skb->len >= 42 ? " arp-sender" : "");
+			if (arp_reply && skb->len >= 42)
+				printf("lx: DIAGARP sender=%u.%u.%u.%u targetip=%u.%u.%u.%u sendermac=%02x:%02x:%02x:%02x:%02x:%02x\n",
+				    d[28], d[29], d[30], d[31], d[38], d[39], d[40], d[41],
+				    d[22], d[23], d[24], d[25], d[26], d[27]);
+		}
 		lx_os_net_input(skb->data, skb->len);
 	}
 }
@@ -981,6 +1050,7 @@ station_up(struct lx_radio *radio)
 	}
 	vif = (struct ieee80211_vif *)roundup2((uintptr_t)radio->vif_memory, 64);
 	vif->type = NL80211_IFTYPE_STATION;
+	vif->bss_conf.txpower = 20;	/* dBm; mac80211 normally initializes this, lx does not (zero meant a 0 dBm firmware limit) */
 	memcpy(vif->addr, hw->wiphy->perm_addr, ETH_ALEN);
 	memcpy(vif->bss_conf.addr, hw->wiphy->perm_addr, ETH_ALEN);
 	vif->bss_conf.vif = vif;
@@ -1313,7 +1383,8 @@ rates_of(const struct ieee80211_supported_band *band, const uint8_t *rates, unsi
 static void
 station_abilities(struct lx_radio *radio, const uint8_t *elements, unsigned length)
 {
-	struct ieee80211_supported_band *band = radio->wiphy->bands[radio->channel->def.chan->band];
+	enum nl80211_band band_index = radio->channel->def.chan->band;
+	struct ieee80211_supported_band *band = radio->wiphy->bands[band_index];
 	struct ieee80211_sta *sta = radio->sta;
 	struct ieee80211_bss_conf *conf = &radio->vif->bss_conf;
 	const uint8_t *e;
@@ -1325,8 +1396,14 @@ station_abilities(struct lx_radio *radio, const uint8_t *elements, unsigned leng
 	if ((e = element(elements, length, 50)) != NULL) {
 		rates |= rates_of(band, e + 2, e[1], &basic);
 	}
-	sta->deflink.supp_rates[band->band] = rates;
-	conf->basic_rates = basic;
+	/* An association response may omit the rates that its beacon/probe response already gave.
+	 * Do not erase those rates when this is called a second time with the response's elements:
+	 * ath10k_peer_assoc_h_rates() turns a zero mask into a peer with no legacy rates, and the
+	 * firmware then never gets a usable data rate for the station. */
+	if (rates != 0 || sta->deflink.supp_rates[band_index] == 0) {
+		sta->deflink.supp_rates[band_index] = rates;
+		conf->basic_rates = basic;
+	}
 	sta->wme = conf->qos = vendor_element(elements, length, wmm) != NULL;
 	sta->deflink.bandwidth = radio->width == 80 ? IEEE80211_STA_RX_BW_80 : radio->width == 40 ? IEEE80211_STA_RX_BW_40 :
 	    IEEE80211_STA_RX_BW_20;
@@ -1709,6 +1786,36 @@ station_width(struct lx_radio *radio, struct linuxkpi_ieee80211_channel *primary
 	}
 }
 
+/* Targeted post-key probe: the same ARP request is sent once as pairwise unicast to the
+ * gateway and once as group broadcast, with different sender IPs (.221/.222) so replies say
+ * which path reached the wired network.  Diagnostic only; not part of the final clean patch. */
+static void
+diagnostic_arp_probe(struct lx_radio *radio, bool group, unsigned total, unsigned tag)
+{
+	static const uint8_t gateway[ETH_ALEN] = { 0x48, 0x3a, 0x02, 0x78, 0xe5, 0xb7 };
+	uint8_t f[1214];
+
+	if (total < 42 || total > sizeof(f)) {
+		return;
+	}
+	bzero(f, sizeof(f));
+	if (group) memset(f, 0xff, ETH_ALEN); else memcpy(f, gateway, ETH_ALEN);
+	memcpy(f + 6, radio->vif->addr, ETH_ALEN);
+	f[12] = 0x08; f[13] = 0x06;
+	f[14] = 0x00; f[15] = 0x01;	/* Ethernet */
+	f[16] = 0x08; f[17] = 0x00;	/* IPv4 */
+	f[18] = 6; f[19] = 4;
+	f[21] = 1;			/* request */
+	memcpy(f + 22, radio->vif->addr, ETH_ALEN);
+	f[28] = 10; f[29] = 14; f[30] = 43; f[31] = (uint8_t)tag;
+	f[38] = 10; f[39] = 14; f[40] = 40; f[41] = 1;
+	/* any bytes past the 42-byte ARP frame are padding: the question these
+	 * probes answer is whether the size of a group-encrypted frame decides
+	 * if it reaches the wired network, not its content. */
+	ethernet_send(radio, f, total);
+	printf("lx: DIAGTX arp %s sender-ip .%u len=%u\n", group ? "broadcast" : "unicast", tag, total);
+}
+
 /*
  * Join the network of that name with that passphrase, in the order mac80211 goes through
  * (net/mac80211/mlme.c of Linux: ieee80211_mgd_auth(), ieee80211_mgd_assoc(), and what the
@@ -1752,6 +1859,15 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	bzero(radio->ba, sizeof(radio->ba));
 	memcpy(radio->want, name, name_length);
 	radio->want_length = (uint8_t)name_length;
+	radio->want_band = what->band;
+	radio->want_channel = (uint8_t)lx_os_option("wchan");
+	radio->native_wifi = lx_os_option("wifin") != 0;
+	radio->want_frequency = radio->want_channel != 0 ? (uint16_t)linuxkpi_ieee80211_channel_to_frequency(radio->want_channel,
+	    radio->want_channel <= 14 ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ) : 0;
+	if (radio->want_frequency != 0) {
+		lx_tell("lx: only access points on channel %u (%u MHz) are candidates for the boot join (wchan=%u)\n",
+		    radio->want_channel, radio->want_frequency, radio->want_channel);
+	}
 	bzero(target, sizeof(*target));
 	if ((ret = station_up(radio)) != 0) {
 		return (ret);
@@ -1763,6 +1879,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 
 		if (network->name_length == name_length && memcmp(network->name, name, name_length) == 0 && network->elements_length != 0 &&
 		    (is_zero_ether_addr(what->bssid) || memcmp(what->bssid, network->sender, ETH_ALEN) == 0) &&
+		    (what->band == 0 || (what->band == 2 && network->frequency < 3000) || (what->band == 5 && network->frequency >= 5000)) &&
+		    (radio->want_frequency == 0 || network->frequency == radio->want_frequency) &&
 		    (!target->found || network->signal > target->signal)) {
 			target->found = true;
 			memcpy(target->address, network->sender, ETH_ALEN);
@@ -1861,6 +1979,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->sta->link[0] = &radio->sta->deflink;
 	radio->sta->mfp = radio->sae;
 	station_abilities(radio, target->elements, target->elements_length);
+	bss_changed(radio, BSS_CHANGED_BASIC_RATES);
 	ret = station_state(radio, IEEE80211_STA_NOTEXIST, IEEE80211_STA_NONE);
 	printf("lx: the access point is made known to the driver: %d\n", ret);
 	if (ret != 0) {
@@ -1913,9 +2032,10 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		frame_send(radio, skb);
 		answer = answer_wait(radio, 500);
 	}
-	lx_tell("lx: ASSOCIATION: %s (status %u); we are its station number %u; its answer has %u bytes of elements\n", answer ==
+	lx_tell("lx: ASSOCIATION: %s (answer=%u status %u); we are its station number %u; its answer has %u bytes of elements\n", answer ==
 	    ANSWER_ASSOCIATED ? "THE ACCESS POINT ACCEPTS" : answer == ANSWER_NONE ? "NO ANSWER from the access point to three "
-	    "requests" : "THE ACCESS POINT REFUSES", radio->answer_status, radio->aid, radio->answer_length);
+	    "requests" : answer == ANSWER_GONE ? "THE ACCESS POINT DEAUTHENTICATED US BEFORE/WHILE ASSOCIATING" :
+	    "THE ACCESS POINT REFUSES", answer, radio->answer_status, radio->aid, radio->answer_length);
 	if (answer != ANSWER_ASSOCIATED) {
 		error = answer == ANSWER_NONE ? ETIMEDOUT : ECONNREFUSED;
 		goto out;
@@ -1986,6 +2106,25 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->joined = true;
 	lx_os_net_link(1);
 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass\n");
+#if 0
+	printf("lx: DIAGTX mode=%s keyidx=%u\n", radio->native_wifi ? "native-qos" : "ethernet-encap",
+	    radio->group_key ? radio->group_key->keyidx : 255);
+	diagnostic_arp_probe(radio, false, 42, 221);	/* small unicast: known good */
+	lx_pause_ms(250);
+	diagnostic_arp_probe(radio, true, 42, 222);	/* small broadcast: known good */
+	lx_pause_ms(250);
+	diagnostic_arp_probe(radio, true, 342, 223);	/* DHCP-sized broadcast */
+	lx_pause_ms(250);
+	diagnostic_arp_probe(radio, true, 576, 224);	/* larger broadcast */
+	lx_pause_ms(250);
+	diagnostic_arp_probe(radio, true, 1200, 225);	/* near-MTU broadcast */
+	lx_pause_ms(250);
+	diagnostic_arp_probe(radio, false, 342, 226);	/* DHCP-sized unicast control */
+	lx_pause_ms(600);
+	printf("lx: DIAGRESULT sz42u=%u sz42b=%u sz342b=%u sz576b=%u sz1200b=%u sz342u=%u interesting=%u\n",
+	    radio->diag_sz[0], radio->diag_sz[1], radio->diag_sz[2], radio->diag_sz[3],
+	    radio->diag_sz[4], radio->diag_sz[5], radio->diag_interesting);
+#endif
 	return (0);
 out:
 	station_leave(radio);
@@ -2015,7 +2154,12 @@ lx_station_join(void)
 	what.passphrase_length = (uint8_t)passphrase_length;
 	what.security = HAKIOS_STA_WPA2_PSK;
 	lx_os_net_attach(radio->wiphy->perm_addr);
-	error = station_join(radio, &what);
+	for (unsigned attempt = 0; attempt < 3; attempt++) {
+		error = station_join(radio, &what);
+		if (error == 0) break;
+		lx_tell("lx: join attempt %u failed with %d; trying the whole join again\n", attempt + 1, error);
+		lx_pause_ms(1000);
+	}
 	explicit_bzero(&what, sizeof(what));
 	return (error);
 }

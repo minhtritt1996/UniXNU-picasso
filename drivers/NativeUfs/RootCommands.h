@@ -45,6 +45,59 @@ static uint32_t gUfsRecoverOk = 0;
 static uint32_t gUfsPoisonLogged = 0;
 static uint32_t gUfsRequeueAttempts = 0;
 static uint32_t gUfsRequeueOk = 0;
+static uint32_t gUfsTmAttempts = 0;
+static uint32_t gUfsTmOk = 0;
+static bool gHostDataDirty = false;
+
+/* Issue one UFS task-management request through task slot 0.  This is the
+ * device-side half of recovery: UTRLCLR only makes the host forget a command,
+ * while the device can keep that SCSI task active and answer every later read
+ * with TASK SET FULL (0x28).  The descriptor layout follows UFSHCI UTMRD:
+ * 16-byte header, request UPIU at byte 16, response UPIU at byte 48. */
+static IOReturn hostTaskManage (uint8_t lun, uint8_t task, uint8_t function, uint8_t *service)
+{
+  if (!gHost.hc || !gHost.virt || !(read32 (gHost.hc, 0x80) & 1u)) return kIOReturnNotReady;
+  if (read32 (gHost.hc, 0x78) & 1u) return kIOReturnBusy;
+  ++gUfsTmAttempts;
+  uint8_t *tm = gHost.virt + kTmOffset;
+  uint32_t *words = reinterpret_cast<uint32_t *> (tm);
+  for (unsigned index = 0; index < 32; ++index) words[index] = 0;
+  tm[8] = 0x0f;                  // overall command status starts invalid
+  tm[16] = 0x04;                 // UPIU_TRANSACTION_TASK_REQ
+  tm[18] = lun;
+  tm[19] = 0;                    // task-management slot/tag 0
+  tm[21] = function;
+  // input_param1 is the LUN and input_param2 the task being managed, both BE32.
+  tm[31] = lun;
+  tm[35] = task;
+  cacheCivac (tm, 128);
+  hostWrite (0x20, 0x200);       // acknowledge any prior task completion bit
+  hostWrite (0x78, 1);
+  uint64_t deadline = 0;
+  clock_interval_to_deadline (100, kMillisecondScale, &deadline);
+  while (read32 (gHost.hc, 0x78) & 1u) {
+    if (mach_absolute_time () >= deadline) {
+      hostWrite (0x7c, ~1u);
+      for (unsigned index = 0; index < 1000u && (read32 (gHost.hc, 0x78) & 1u); ++index) IODelay (10);
+      UFS_RECOVERY_LOG ("UFS_TM fn=%02x lun=%u task=%u timeout db=%08x\n",
+                        function, lun, task, read32 (gHost.hc, 0x78));
+      return kIOReturnTimeout;
+    }
+    hostCpuRelax ();
+  }
+  cacheInvalidate (tm, 128);
+  const uint32_t ocs = tm[8];
+  const uint32_t rsp = tm[48];
+  const uint32_t response = tm[54];
+  const uint32_t result = tm[63];
+  if (service) *service = static_cast<uint8_t> (result);
+  if (ocs == 0 && rsp == 0x24) ++gUfsTmOk;
+  UFS_RECOVERY_LOG ("UFS_TM fn=%02x lun=%u task=%u ocs=%02x rsp=%02x response=%02x service=%02x attempts=%u ok=%u\n",
+                    function, lun, task, ocs, rsp, response, result,
+                    gUfsTmAttempts, gUfsTmOk);
+  if (ocs != 0 || rsp != 0x24 || response != 0) return kIOReturnIOError;
+  return kIOReturnSuccess;
+}
 
 static void ufsRequeueNote (unsigned attempt, uint64_t lba, uint32_t ocs)
 {
@@ -66,13 +119,27 @@ static void ufsPoisonNote (const char *why, uint32_t db, uint32_t is,
   ++gUfsPoisonEvents;
   if (gUfsPoisonLogged >= 8u) return;
   ++gUfsPoisonLogged;
+  /* IS bit 2 is UIC_ERROR. The layer registers are the only evidence that
+   * distinguishes LINERESET/PA, DL NAC/replay, NL, TL and DME failures; Linux
+   * reads exactly these registers before choosing repair versus reset. */
+  uint32_t uicpa = 0, uicdl = 0, uicnl = 0, uictl = 0, uicdme = 0;
+  if ((is & 4u) && gHost.hc) {
+    uicpa = read32 (gHost.hc, 0x38);
+    uicdl = read32 (gHost.hc, 0x3c);
+    uicnl = read32 (gHost.hc, 0x40);
+    uictl = read32 (gHost.hc, 0x44);
+    uicdme = read32 (gHost.hc, 0x48);
+  }
   UFS_RECOVERY_LOG ("UFS_POISON #%u why=%s db=%08x is=%08x polls=%u ocs=%02x "
-                    "timeout_us=%u lba=%llx result=%08x rec=%d attempts=%u ok=%u\n",
+                    "timeout_us=%u lba=%llx result=%08x rec=%d attempts=%u ok=%u "
+                    "uic=%08x/%08x/%08x/%08x/%08x\n",
                     gUfsPoisonEvents, why, db, is, polls, ocs,
                     gRootDiagnostic.timeoutUs,
                     static_cast<unsigned long long> (gRootDiagnostic.lba),
                     gRootDiagnostic.result, gUfsRecovery,
-                    gUfsRecoverAttempts, gUfsRecoverOk);
+                    gUfsRecoverAttempts, gUfsRecoverOk,
+                    uicpa, uicdl, uicnl, uictl, uicdme);
+  (void) uicpa; (void) uicdl; (void) uicnl; (void) uictl; (void) uicdme;
 }
 
 static bool hostRecoverSlot0 (const char *why)
@@ -90,6 +157,33 @@ static bool hostRecoverSlot0 (const char *why)
   uint32_t db = read32 (gHost.hc, 0x58);
   uint32_t is = read32 (gHost.hc, 0x20);
   if ((db & 1u) || (is & kUfsFatalStatus)) return false;
+  /* UTRLCLR releases only the host-side slot. A UIC_ERROR latched in IS is
+   * write-one-to-clear; leaving it pending keeps the UniPro error state
+   * visible across every requeue. Fatal bits were rejected above, so clear
+   * the remaining pending causes after the slot is released. */
+  if (is) hostWrite (0x20, is);
+  is = read32 (gHost.hc, 0x20);
+  if (is & kUfsFatalStatus) return false;
+  /* If the timed-out request was a SCSI command, tell the device to abort
+   * task tag 0 as well.  Without this half the first retry completes quickly
+   * but with SCSI TASK SET FULL (0x28), exactly as observed on hardware.  If
+   * aborting the individual task fails, use a logical-unit reset as the next
+   * bounded recovery step; both are task-management requests, not writes. */
+  if (gRootDiagnostic.type == 1) {
+    uint8_t service = 0xff;
+    IOReturn tm = hostTaskManage (gRootDiagnostic.lun, 0, 0x01, &service);  // UFS_ABORT_TASK
+    if (tm != kIOReturnSuccess || service != 0) {
+      UFS_RECOVERY_LOG ("UFS_TM_ABORT failed result=%08x service=%02x; trying logical reset\n",
+                        static_cast<unsigned> (tm), service);
+      service = 0xff;
+      tm = hostTaskManage (gRootDiagnostic.lun, 0, 0x08, &service);       // UFS_LOGICAL_RESET
+    }
+    if (tm != kIOReturnSuccess || service != 0) {
+      UFS_RECOVERY_LOG ("UFS_TM recovery failed result=%08x service=%02x\n",
+                        static_cast<unsigned> (tm), service);
+      return false;
+    }
+  }
   gHost.poisoned = false;
   gHost.ready = true;
   ++gUfsRecoverOk;
@@ -202,18 +296,31 @@ static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t tim
   words[4] = static_cast<uint32_t> (ucdPhys);
   words[5] = static_cast<uint32_t> (ucdPhys >> 32);
   words[6] = (512U >> 2) | ((kRspOffset >> 2) << 16);
-  words[7] = (dataBytes ? 1U : 0U) | ((kPrdtOffset >> 2) << 16);
+  constexpr uint32_t kPrdtMaxChunk = 262144U; // JESD223C PRDT Data Byte Count max is 256 KiB (18-bit 0-based).
+  uint32_t prdtCount = dataBytes ? ((dataBytes + kPrdtMaxChunk - 1U) / kPrdtMaxChunk) : 0U;
+  words[7] = prdtCount | ((kPrdtOffset >> 2) << 16);
   if (dataBytes) {
     uint64_t dataPhys = gHost.phys + kDataOffset;
     uint32_t *prd = reinterpret_cast<uint32_t *> (gHost.virt + kUcdOffset + kPrdtOffset);
-    prd[0] = static_cast<uint32_t> (dataPhys);
-    prd[1] = static_cast<uint32_t> (dataPhys >> 32);
-    prd[2] = 0;
-    prd[3] = dataBytes - 1;
+    uint32_t rem = dataBytes;
+    for (uint32_t idx = 0; idx < prdtCount; ++idx) {
+      uint32_t chunk = rem > kPrdtMaxChunk ? kPrdtMaxChunk : rem;
+      prd[idx * 4 + 0] = static_cast<uint32_t> (dataPhys);
+      prd[idx * 4 + 1] = static_cast<uint32_t> (dataPhys >> 32);
+      prd[idx * 4 + 2] = 0;
+      prd[idx * 4 + 3] = chunk - 1U;
+      dataPhys += chunk;
+      rem -= chunk;
+    }
   }
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT utrd=end\n");
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT cache_clean=begin\n");
-  cacheCivac (gHost.virt, kDataOffset + dataBytes);
+  if (direction == 1 && dataBytes) {
+    cacheCivac (gHost.virt, kDataOffset + dataBytes);
+    gHostDataDirty = false;
+  } else {
+    cacheCivac (gHost.virt, kDataOffset);
+  }
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT cache_clean=end\n");
   hostWrite (0x20, 1);  // Acknowledge completion only; preserve error evidence.
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT is_ack=end\n");
@@ -259,7 +366,7 @@ static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t tim
     return recordTransport (end == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, *ocs);
   }
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT response invalidate=begin\n");
-  cacheInvalidate (gHost.virt, kDataOffset + dataBytes);
+  cacheInvalidate (gHost.virt, (direction == 2 && dataBytes) ? (kDataOffset + dataBytes) : kDataOffset);
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT response invalidate=end\n");
   gRootDiagnostic.response = loadBe32 (gHost.virt + kUcdOffset + kRspOffset);
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT response read=end word0=%08x\n", gRootDiagnostic.response);
@@ -305,8 +412,10 @@ static bool hostClearUcd (void)
     NATIVE_UFS_TRACE ("NATIVE_UFS_UCD clear=failed reason=fatal is=%x\n", interrupt);
     return false;
   }
+  constexpr unsigned kPrdtMaxEntries = (kDataMax + 262143U) / 262144U;
+  static_assert (kUcdOffset + kPrdtOffset + kPrdtMaxEntries * 16U <= kDataOffset, "PRDT overlaps data");
   uint32_t *words = reinterpret_cast<uint32_t *> (gHost.virt + kUcdOffset);
-  for (unsigned index = 0; index < (kPrdtOffset + 16) / 4; index++) {
+  for (unsigned index = 0; index < (kPrdtOffset + kPrdtMaxEntries * 16U) / 4; index++) {
     words[index] = 0;
   }
   NATIVE_UFS_TRACE ("NATIVE_UFS_UCD clear=end\n");
@@ -361,7 +470,7 @@ static IOReturn hostNop (void)
 // Run a SCSI command. direction 0: no data, 1: host -> device from the DMA data area (already filled by the caller), 2: device
 // -> host into the DMA data area. Callers other than hostWrite4k never pass direction 1.
 static IOReturn hostScsiDir (uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction, uint32_t dataBytes,
-                             uint32_t timeoutUs, uint32_t *scsiStatus)
+                             uint32_t timeoutUs, uint32_t *scsiStatus, unsigned taskSetRetry = 0)
 {
   *scsiStatus = 0xffff;
   if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > kDataMax || direction > 2 ||
@@ -414,6 +523,16 @@ static IOReturn hostScsiDir (uint8_t lun, const uint8_t *cdb, unsigned cdbLength
   if (!*scsiStatus && ((rsp[1] & 0x60) || gRootDiagnostic.residual)) return hostProtocolError (6);
   IOReturn result = *scsiStatus == 0 ? kIOReturnSuccess : kIOReturnNotReady;
   gRootDiagnostic.result = static_cast<uint32_t> (result);
+  /* TASK SET FULL means the device still owns a previous task even though the
+   * host slot is free.  Abort/reset that task and resubmit this command in
+   * the driver; returning NotReady here is what turns one UFS timeout into a
+   * permanent stream of APFS/dyld read failures. */
+  if (*scsiStatus == 0x28 && gUfsRecovery >= 2 && taskSetRetry < 3u &&
+      hostRecoverSlot0 ("task_set_full")) {
+    ufsRequeueNote (taskSetRetry + 1u, gRootDiagnostic.lba, 0x28);
+    return hostScsiDir (lun, cdb, cdbLength, direction, dataBytes, timeoutUs,
+                        scsiStatus, taskSetRetry + 1u);
+  }
   return result;
 }
 
@@ -586,11 +705,16 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
     return kIOReturnNotReady;
   }
   gRootDiagnostic.lba = lba;
+  gHostDataDirty = true;
   memcpy (gHost.virt + kDataOffset, src, blocks * 4096U);
   uint8_t cdb[10] = { 0x2a, uint8_t (fua ? 0x08 : 0), uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
   uint32_t scsi = 0;
   IOReturn status = hostScsiDir (0, cdb, 10, 1, blocks * 4096U, 2000000, &scsi);
+  if (gHostDataDirty && !gHost.poisoned) {
+    cacheCivac (gHost.virt + kDataOffset, blocks * 4096U);
+    gHostDataDirty = false;
+  }
   IOLockUnlock (gHost.lock);
   return status;
 }

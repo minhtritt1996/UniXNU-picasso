@@ -131,8 +131,15 @@ def main():
 
     archive = out / 'libRaphaelWifi.a'
     archive.unlink(missing_ok=True)
-    subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *map(str, objects)], check=True)
-    print(f'RaphaelWifi: archive built ({len(objects)} objects): {archive}')
+    apple_ld = Path('/opt/unixnu-linux/CommandLineTools/usr/bin/ld')
+    if apple_ld.exists():
+        # Linux llvm-ar archives are not reliably indexed by the Apple linker used
+        # for the kernel. A single relocatable Mach-O object is accepted at the
+        # force-load path even though the historical file name ends in .a.
+        subprocess.run([str(apple_ld), '-r', '-arch', 'arm64', '-o', str(archive), *map(str, objects)], check=True)
+    else:
+        subprocess.run(['xcrun', 'ar', 'rcs', str(archive), *map(str, objects)], check=True)
+    print(f'RaphaelWifi: linked ({len(objects)} objects): {archive}')
 
 
 if __name__ == '__main__':

@@ -63,6 +63,7 @@ extern int rtrequest_scoped(int req, struct sockaddr *dst,
     struct sockaddr *gateway, struct sockaddr *netmask, int flags,
     struct rtentry **ret_nrt, unsigned int ifscope);
 extern proc_t current_proc(void);
+extern uint64_t mach_absolute_time(void);
 
 /* bsd/sys/sockio_private.h is not exported to drivers.  This is its exact
  * definition; Apple's own tests/net_test_lib.c:ifnet_attach_ip() calls
@@ -110,6 +111,8 @@ enum dhcp_state {
 };
 
 static enum dhcp_state dhcp_st;
+static uint32_t dhcp_xid;
+static uint16_t dhcp_ipid;
 static uint32_t dhcp_next;
 static unsigned dhcp_retry;
 static uint8_t dhcp_mac[6];
@@ -161,6 +164,24 @@ dhcp_put32(uint8_t *p, uint32_t v)
 /* ------------------------------------------------------------ transmit */
 
 static void
+dhcp_ensure_xid(void)
+{
+	uint64_t now;
+
+	if (dhcp_xid != 0) {
+		return;
+	}
+	now = mach_absolute_time();
+	dhcp_xid = (uint32_t)now ^ ((uint32_t)dhcp_mac[0] << 24) ^
+	    ((uint32_t)dhcp_mac[1] << 16) ^ ((uint32_t)dhcp_mac[4] << 8) ^ dhcp_mac[5];
+	if (dhcp_xid == 0) {
+		dhcp_xid = DHCP_XID;
+	}
+	dhcp_ipid = (uint16_t)dhcp_xid;
+	printf("DHCP: xid %08x\n", dhcp_xid);
+}
+
+static void
 dhcp_send(uint8_t msgtype)
 {
 	uint8_t frame[14 + 20 + 8 + DHCP_BOOTP_LEN];
@@ -176,6 +197,7 @@ dhcp_send(uint8_t msgtype)
 	unsigned i;
 
 	bzero(frame, sizeof(frame));
+	dhcp_ensure_xid();
 
 	/* Ethernet: broadcast, our own MAC, IPv4 */
 	for (i = 0; i < 6; i++) {
@@ -189,9 +211,9 @@ dhcp_send(uint8_t msgtype)
 	ip[0] = 0x45;
 	ip[1] = 0;
 	dhcp_put16(ip + 2, (uint16_t)(20 + udp_len));
-	dhcp_put16(ip + 4, 0x1234);
+	dhcp_put16(ip + 4, dhcp_ipid++);
 	dhcp_put16(ip + 6, 0);
-	ip[8] = 64;
+	ip[8] = 255;
 	ip[9] = 17;                 /* IPPROTO_UDP */
 	ip[12] = ip[13] = ip[14] = ip[15] = 0;
 	ip[16] = ip[17] = ip[18] = ip[19] = 0xff;
@@ -207,9 +229,16 @@ dhcp_send(uint8_t msgtype)
 	bootp[1] = 1;               /* Ethernet */
 	bootp[2] = 6;               /* MAC length */
 	bootp[3] = 0;
-	dhcp_put32(bootp + 4, DHCP_XID);
+	dhcp_put32(bootp + 4, dhcp_xid);
 	dhcp_put16(bootp + 8, 0);  /* secs */
-	dhcp_put16(bootp + 10, 0x8000); /* ask for a broadcast reply */
+	/* v70 evidence: the only OFFER this network ever sent (to configd's
+	 * client, xid 24d53d3c) went UNICAST to the offered yiaddr, because
+	 * Apple's client does not set the broadcast bit.  Our broadcast-bit
+	 * DISCOVERs never got any answer at all - either the server/relay
+	 * drops them or the broadcast OFFER never makes it back onto the air.
+	 * This client reads raw Ethernet frames, so a unicast OFFER is just
+	 * as receivable, exactly like configd's. */
+	dhcp_put16(bootp + 10, 0x0000); /* unicast reply, like configd's client */
 	for (i = 0; i < 6; i++) {
 		bootp[28 + i] = dhcp_mac[i];
 	}
@@ -220,13 +249,18 @@ dhcp_send(uint8_t msgtype)
 
 	opt = bootp + 240;
 	*opt++ = 53; *opt++ = 1; *opt++ = msgtype;                 /* message type */
+	*opt++ = 55; *opt++ = 9;                                   /* configd's parameter list */
+	*opt++ = 1; *opt++ = 121; *opt++ = 3; *opt++ = 6; *opt++ = 15;
+	*opt++ = 108; *opt++ = 114; *opt++ = 119; *opt++ = 252;
+	*opt++ = 57; *opt++ = 2; *opt++ = 5; *opt++ = 220;          /* max message size 1500 */
 	*opt++ = 61; *opt++ = 7; *opt++ = 1;                       /* client id */
 	for (i = 0; i < 6; i++) {
 		*opt++ = dhcp_mac[i];
 	}
-	*opt++ = 55; *opt++ = 5;                                   /* parameter list */
-	*opt++ = 1;  *opt++ = 3;  *opt++ = 6; *opt++ = 51; *opt++ = 54;
-	if (msgtype == 3) {                                         /* REQUEST */
+	if (msgtype == 1) {
+		*opt++ = 51; *opt++ = 4;                                  /* requested lease: 90 days */
+		*opt++ = 0; *opt++ = 0x76; *opt++ = 0xa7; *opt++ = 0;
+	} else if (msgtype == 3) {                                  /* REQUEST */
 		*opt++ = 50; *opt++ = 4;
 		for (i = 0; i < 4; i++) {
 			*opt++ = dhcp_yiaddr[i];
@@ -238,9 +272,14 @@ dhcp_send(uint8_t msgtype)
 			}
 		}
 	}
+	*opt++ = 12; *opt++ = 6;                                   /* host name */
+	memcpy(opt, "iPhone", 6);
+	opt += 6;
 	*opt++ = 255;                                               /* end */
 
-	/* UDP checksum with the IPv4 pseudo header */
+	/* UDP checksum with the IPv4 pseudo header.  Zero is legal for IPv4, but
+	 * enterprise DHCP relays are not always liberal in what they accept; keep
+	 * the checksum valid here. */
 	pseudo = 0;
 	pseudo += 0x0000 + 0x0000 + 0xffff + 0xffff;  /* src 0.0.0.0, dst 255.255.255.255 */
 	pseudo += 17u + (uint32_t)udp_len;
@@ -262,6 +301,7 @@ dhcp_reset(void)
 	dhcp_retry = 0;
 	dhcp_have_server = 0;
 	dhcp_next = 0;
+	dhcp_xid = 0;
 	bzero(dhcp_yiaddr, sizeof(dhcp_yiaddr));
 	bzero(dhcp_server, sizeof(dhcp_server));
 	bzero(dhcp_mask, sizeof(dhcp_mask));
@@ -606,7 +646,7 @@ hakios_dhcp_input(const uint8_t *eth, size_t len)
 	}
 	xid = ((uint32_t)bootp[4] << 24) | ((uint32_t)bootp[5] << 16) |
 	    ((uint32_t)bootp[6] << 8) | bootp[7];
-	if (xid != DHCP_XID) {
+	if (xid != dhcp_xid) {
 		return;
 	}
 	dhcp_option(bootp, bootp_len, &msgtype);
@@ -643,6 +683,7 @@ hakios_dhcp_input(const uint8_t *eth, size_t len)
 void
 hakios_dhcp_tick(uint32_t polls, int link_up, const uint8_t mac[6])
 {
+	static int ipst = -1;
 	unsigned i;
 	if (!link_up) {
 		if (dhcp_st != DHCP_IDLE) {
@@ -653,6 +694,40 @@ hakios_dhcp_tick(uint32_t polls, int link_up, const uint8_t mac[6])
 	}
 	for (i = 0; i < 6; i++) {
 		dhcp_mac[i] = mac[i];
+	}
+
+	/* ipst=1: static-IPv4 experiment.  The ARP diagnostics proved unicast
+	 * and broadcast both pass after join, yet no DHCP OFFER ever comes
+	 * back - even though configd's own client did configure this very
+	 * address once (the v70 SSH/internet boot).  This seeds the same
+	 * lease values by hand and runs the exact dhcp_install() path, so the
+	 * IP data plane (ping, SSH, internet) is tested with zero dependence
+	 * on the DHCP server. */
+	if (ipst < 0) {
+		int on = 0;
+		ipst = 0;
+		if (PE_parse_boot_argn("ipst", &on, sizeof(on)) && on) {
+			ipst = 1;
+		}
+	}
+	if (ipst == 1) {
+		printf("DHCP: ipst static install 10.14.41.166/22 gw 10.14.40.1\n");
+		dhcp_yiaddr[0] = 10; dhcp_yiaddr[1] = 14;
+		dhcp_yiaddr[2] = 41; dhcp_yiaddr[3] = 166;
+		dhcp_mask[0] = 255; dhcp_mask[1] = 255;
+		dhcp_mask[2] = 252; dhcp_mask[3] = 0;
+		dhcp_router[0] = 10; dhcp_router[1] = 14;
+		dhcp_router[2] = 40; dhcp_router[3] = 1;
+		dhcp_dns[0] = 10; dhcp_dns[1] = 14;
+		dhcp_dns[2] = 2;  dhcp_dns[3] = 3;
+		dhcp_dns2[0] = 10; dhcp_dns2[1] = 14;
+		dhcp_dns2[2] = 2;  dhcp_dns2[3] = 2;
+		dhcp_dns_count = 2;
+		dhcp_install();
+		ipst = 2;
+		/* deliberately NOT bound: the DHCP state machine keeps probing,
+		 * so a real OFFER/ACK is still detected and printed (and would
+		 * reinstall the lease by itself). */
 	}
 	if (dhcp_st == DHCP_BOUND) {
 		netprobe_tick(polls);

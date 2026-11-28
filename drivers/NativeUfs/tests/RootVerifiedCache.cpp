@@ -213,13 +213,13 @@ int main() {
     puts("PASS multi-slot short tail, geometry invalidation and insufficient/null storage fallback");
   }
   {
-    Shared s(12,10);Ops o(s);
-    for(unsigned record=0;record<9;++record)o.good(record*256,8);
-    unsigned valid=0;for(auto &entry:s.cache.entries){valid+=entry.valid;assert(entry.age<8);}
-    assert(valid==8);auto r=o.run(0,8);assert(!r.status && o.reads==10);
-    for(size_t i=7*kDataMax+16;i<s.extra.size();++i)assert(s.extra[i]==0xa7);
+    Shared s(kUfsVerifiedCacheRecords + 2, kUfsVerifiedCacheRecords + 2); Ops o(s);
+    for(unsigned record=0;record<kUfsVerifiedCacheRecords+1;++record)o.good(record*256,8);
+    unsigned valid=0;for(auto &entry:s.cache.entries){valid+=entry.valid;assert(entry.age<kUfsVerifiedCacheRecords);}
+    assert(valid==kUfsVerifiedCacheRecords);auto r=o.run(0,8);assert(!r.status && o.reads==kUfsVerifiedCacheRecords+2);
+    for(size_t i=(kUfsVerifiedCacheRecords-1)*kDataMax+16;i<s.extra.size();++i)assert(s.extra[i]==0xa7);
     s.canaries();
-    puts("PASS oversized storage is capped at 8 slots with bounded ages and untouched excess bytes");
+    puts("PASS oversized storage is capped at kUfsVerifiedCacheRecords slots with bounded ages and untouched excess bytes");
   }
   {
     Shared s(12,8);s.concurrent=true;Ops first(s),second(s);UfsWindowResult a{},b{};
@@ -232,6 +232,103 @@ int main() {
     assert(s.window.try_lock());s.window.unlock();s.canaries();
     puts("PASS concurrent multi-slot misses/hits retain each authenticated snapshot and release the lock");
   }
-  puts("PASS ALL 21 authenticated-cache scenarios");
+  {
+    // Multi-record batching (recordBytes = 32768, kDataMax = 131072 -> maxBatch = 4).
+    Shared s(4, 8); Ops o(s);
+    o.bytes = 8 * 32768;
+    o.recordBytes = 32768;
+    // 1. 4-record sequential read issues 1 transport read and verifies 4 records; follow-up hits use 0 reads.
+    o.good(0, 256);
+    assert(o.reads == 1 && o.checks == 4 && s.cache.stats.misses == 4);
+    for (unsigned r = 0; r < 4; ++r) o.good(r * 64, 64);
+    assert(o.reads == 1 && s.cache.stats.hits == 4);
+    s.canaries();
+    puts("PASS multi-record sequential batch reads 4 records in 1 transport op and caches all 4");
+  }
+  {
+    // 2. Stops batch before an already-cached record in extra slot 1.
+    Shared s(4, 8); Ops o(s);
+    o.bytes = 8 * 32768;
+    o.recordBytes = 32768;
+    o.good(5 * 64, 64); // caches record 5 in slot 0 (reads == 1, checks == 1)
+    o.good(128, 64);    // caches record 2 in slot 1 (reads == 2, checks == 2)
+    assert(o.reads == 2);
+    o.good(0, 256); // batch [0,1] (1 read, +2 checks), hit [2], read [3] (1 read, +1 check) -> total 4 reads, 5 checks
+    assert(o.reads == 4 && o.checks == 5);
+    s.canaries();
+    puts("PASS multi-record batch stops before cached record");
+  }
+  {
+    // 3. Mid-batch verify failure at record 1 preserves record 0 and leaves unrelated extra slot intact.
+    Shared s(4, 8); Ops o(s);
+    o.bytes = 8 * 32768;
+    o.recordBytes = 32768;
+    o.good(5 * 64, 64); // record 5 in slot 0
+    o.good(6 * 64, 64); // record 6 in slot 1
+    o.badVerify = 4; // verify #1 rec 5, #2 rec 6, #3 rec 0, #4 rec 1
+    auto r = o.run(0, 256);
+    assert(r.status == 3 && r.done == 32768);
+    o.badVerify = 0;
+    o.good(0, 64); // rec 0 hit (slot 0)
+    o.good(6 * 64, 64); // rec 6 hit (slot 1)
+    assert(o.reads == 3); // 2 setup reads + 1 batch read; no new reads for rec 0 or rec 6
+    s.canaries();
+    puts("PASS mid-batch verify failure keeps prior verified records and unrelated slots");
+  }
+  {
+    // 4. Batch read failure invalidates slot 0 and keeps LRU ages valid/compact.
+    Shared s(4, 8); Ops o(s);
+    o.bytes = 8 * 32768;
+    o.recordBytes = 32768;
+    o.good(5 * 64, 64); // slot 0 (age 1)
+    o.good(6 * 64, 64); // slot 1 (age 0)
+    o.badRead = 3;
+    auto r = o.run(0, 256);
+    assert(r.status == 2 && r.done == 0);
+    unsigned valid = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+      if (s.cache.entries[i].valid) { ++valid; assert(s.cache.entries[i].age < valid || s.cache.entries[i].age < 8); }
+    }
+    assert(valid == 1 && !s.cache.entries[0].valid && s.cache.entries[1].valid && s.cache.entries[1].age == 0);
+    o.badRead = 0;
+    o.good(6 * 64, 64); // slot 1 still hits
+    assert(o.reads == 3);
+    s.canaries();
+    puts("PASS batch read failure invalidates slot 0 and compacts remaining ages");
+  }
+  {
+    // 5. Short tail record at end of a 4-record batch.
+    Shared s(4, 8); Ops o(s);
+    o.absolute = 4096;
+    o.bytes = 3 * 32768 + 512;
+    o.recordBytes = 32768;
+    o.good(0, 193);
+    assert(o.reads == 1 && o.checks == 4 && s.cache.stats.readBytes == 3 * 32768 + 4096);
+    o.good(192, 1);
+    assert(o.reads == 1);
+    s.canaries();
+    puts("PASS multi-record batch handles short final record");
+  }
+  {
+    // 6. slots == 2 with batch == 4 keeps ages bounded and retains latest slots.
+    Shared s(4, 2); Ops o(s);
+    o.bytes = 8 * 32768;
+    o.recordBytes = 32768;
+    s.cache.extraBytes = 32768; // 1 extra 32 KiB slot -> slots == 2
+    o.good(0, 256);
+    assert(o.reads == 1 && o.checks == 4);
+    unsigned valid = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+      assert(s.cache.entries[i].valid && s.cache.entries[i].age < 2);
+      ++valid;
+    }
+    assert(valid == 2 && s.cache.entries[0].age != s.cache.entries[1].age);
+    o.good(3 * 64, 64); // record 3 hit
+    o.good(0, 64);      // record 0 hit
+    assert(o.reads == 1);
+    s.canaries();
+    puts("PASS multi-record batch with 2 slots keeps compact ages and verified hits");
+  }
+  puts("PASS ALL 27 authenticated-cache scenarios");
   return 0;
 }

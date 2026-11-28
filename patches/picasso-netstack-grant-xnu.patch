@@ -1,0 +1,58 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9771,6 +9771,9 @@
+ static void
+ picasso_ifnamer_mount(proc_t p, user_addr_t scratch)
+ {
++    picasso_netsvc_prepare(p, scratch, vfs_context_current());
++    printf("PICASSO_NETWORK config ifnamer_mount=skipped\n");
++    return;
+     /* bindfs forwards va_name from the backing vnode. Preserve the bundle's
+      * basename as well as its contents: URL resource/property APIs must never
+      * see the source directory named "ifnamer" as the bundle's name. */
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4758,6 +4758,16 @@
+ 			}
+ 		}
+ #endif
++		bool stackGrant = false;
++		if (!strcmp(service->getMetaClass()->getClassName(), "IONetworkStack")) {
++			char caller[32] = {};
++			proc_name(proc_selfpid(), caller, sizeof(caller));
++			if (!strcmp(caller, "configd")) {
++				service->setProperty(kIOUserClientClassKey, "HakiosNetworkStackUserClient");
++				stackGrant = true;
++				IOLog("PICASSO_NETWORK stack_early_bind=1 pid=%d\n", proc_selfpid());
++			}
++		}
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
+ 
+@@ -4876,6 +4886,8 @@
+ 			OSSafeReleaseNULL(requiredEntitlement);
+ 
+ 			const bool audioGrant = picasso_audio_open_grant(service, client, owningTask, connect_type);
++			const bool allowStackClient = stackGrant &&
++			    !strcmp(client->getMetaClass()->getClassName(), "HakiosNetworkStackUserClient");
+ 			if (audioGrant) {
+ 				static unsigned reports;
+ 				if (__atomic_fetch_add(&reports, 1U, __ATOMIC_RELAXED) < 8)
+@@ -4888,7 +4900,7 @@
+ 			}
+ #if CONFIG_MACF
+ 			/* The service's grant (native_sandbox_grant) stands in for the sandbox's verdict on the render server's open. */
+-			else if (!audioGrant && !native_sandbox_grant(service)
++			else if (!audioGrant && !allowStackClient && !native_sandbox_grant(service)
+ 			    && 0 != mac_iokit_check_open(kauth_cred_get(), client, connect_type)) {
+ 				IOLog("IOUC %s failed MACF in process %s\n",
+ 				    client->getMetaClass()->getClassName(), creatorNameCStr);
+@@ -4897,7 +4909,7 @@
+ #endif
+ 
+ 			if ((kIOReturnSuccess == res)
+-			    && !audioGrant && !native_sandbox_grant(service)
++			    && !audioGrant && !allowStackClient && !native_sandbox_grant(service)
+ 			    && gIOUCFilterCallbacks
+ 			    && gIOUCFilterCallbacks->io_filter_resolver) {
+ 				io_filter_policy_t filterPolicy;

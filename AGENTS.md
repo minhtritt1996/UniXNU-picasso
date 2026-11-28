@@ -21,6 +21,22 @@ docker exec unixnu-kd439-builder bash -lc '
 - The container may write root-owned files into `.cache`/`out` — this is a known pre-existing condition. Work around with user-owned copies when needed; do not delete root-owned trees blindly.
 - Boot image packing: see HANDOFF-DEVIN.md section 3 (uses `UniXNU-picasso/uefi/SILICIUM_UEFI.fd` and `unixnu/prebuilt/device-tree.dtb`).
 
+## Release-based test-image packaging (mandatory)
+
+- NEVER splice a test kernel into a payload copied from `out/...`, `build/...`, or a previous experiment. For release-based tests, the payload MUST be extracted from the exact base boot image in the same packaging run. This invariant exists because stale-payload packaging once brought back the old 60 Hz/status-bar UI regression while testing Wi-Fi.
+- Use `scripts/picasso-release-test-image.py` for release-based test images. Example:
+  ```bash
+  python3 scripts/picasso-release-test-image.py \
+    --base release/boot-w22-final.img \
+    --kernel out/picasso/kernel/kernel.macho \
+    --output build/<name>/<name>.img \
+    --set-arg wifiband=5 --drop-arg net_ports \
+    --require-arg wifi=1 --require-arg wifiband=5
+  ```
+- The script validates the base image ID, payload provenance, boot-arg length/duplicates, kernel/config round-trip hashes, recomputed boot image ID, and writes `<image>.manifest.json`. Do not boot a release-based test image without this manifest or an equivalent explicit validation record.
+- Do not add any `sheng-vsync=` override in release-based images unless the user explicitly asks for that experiment; the script rejects it by default.
+- The older full payload recipe in HANDOFF-DEVIN.md is for reconstructing a payload intentionally, not for quick kernel/boot-arg test images.
+
 ## Device access
 
 - RAM-boot only: `fastboot boot <image>`. NEVER flash. Fastboot serial `f9f3d7b0`.
