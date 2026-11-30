@@ -437,8 +437,20 @@ gic_poll_runs(__unused void *argument, __unused wait_result_t result)
 	if (poll_us < 100) poll_us = 100;
 	if (poll_us > 5000) poll_us = 5000;
 
+	bool any_hw_seen = false;
+
 	for (uint32_t tick = 0;; tick++) {
 		bool need_fast_poll = false;
+
+		for (unsigned i = 0; i < GIC_POLL_SLOTS; i++) {
+			struct gic_poll_slot *slot = &gic_poll_slots[i];
+
+			if (slot->enabled && slot->handler != NULL && slot->hw_irq &&
+			    armcpu_spi_count != NULL && armcpu_spi_count(slot->hw_intid) > 0) {
+				any_hw_seen = true;
+				break;
+			}
+		}
 
 		for (unsigned i = 0; i < GIC_POLL_SLOTS; i++) {
 			struct gic_poll_slot *slot = &gic_poll_slots[i];
@@ -449,7 +461,7 @@ gic_poll_runs(__unused void *argument, __unused wait_result_t result)
 			if (slot->hw_irq) {
 				uint64_t hw_cnt = armcpu_spi_count != NULL ? armcpu_spi_count(slot->hw_intid) : 0;
 
-				if (hw_cnt == 0) {
+				if (!any_hw_seen && tick < 8000u && hw_cnt == 0) {
 					need_fast_poll = true;
 					if ((tick & 3u) == 0) {
 						slot->count++;

@@ -48,6 +48,43 @@ static uint32_t gUfsRequeueOk = 0;
 static uint32_t gUfsTmAttempts = 0;
 static uint32_t gUfsTmOk = 0;
 static bool gHostDataDirty = false;
+static bool gInLinkReset = false;
+static uint32_t gUfsLinkResets = 0;
+static uint32_t gUfsLinkResetsOk = 0;
+static uint32_t gActiveSlot = 0;
+
+static inline uint32_t hostSlotMask (void)
+{
+  return 1u << (gActiveSlot & 31u);
+}
+
+static inline uint8_t *hostSlotUtrd (void)
+{
+  return gHost.virt + (gActiveSlot & 31u) * 32u;
+}
+
+static bool hostAdvanceFreeSlot (const char *why)
+{
+  (void) why;
+  if (!gHost.hc) return false;
+  const uint32_t db = read32 (gHost.hc, 0x58);
+  for (uint32_t k = 1; k < 32u; ++k) {
+    const uint32_t slot = (gActiveSlot + k) & 31u;
+    if (!(db & (1u << slot))) {
+      UFS_RECOVERY_LOG ("UFS_SLOT_ROTATE why=%s old=%u new=%u db=%08x\n",
+                        why, gActiveSlot, slot, db);
+      gActiveSlot = slot;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* RootCommands is included before RootQueue in the host harness; the kernel
+ * include order is the reverse. Keep the prototypes visible in both orders. */
+static bool hostWaitRegister (unsigned offset, uint32_t mask, uint32_t value);
+static bool hostStartQueue (const char **why);
+static IOReturn hostNop (void);
 
 /* Issue one UFS task-management request through task slot 0.  This is the
  * device-side half of recovery: UTRLCLR only makes the host forget a command,
@@ -142,6 +179,162 @@ static void ufsPoisonNote (const char *why, uint32_t db, uint32_t is,
   (void) uicpa; (void) uicdl; (void) uicnl; (void) uictl; (void) uicdme;
 }
 
+static bool hostUicCmd3 (uint32_t cmd, uint32_t arg1, uint32_t arg2, uint32_t arg3,
+                         uint32_t *outArg2, uint32_t *outArg3)
+{
+  if (!hostWaitRegister (0x30, 8, 8)) return false;
+  hostWrite (0x20, 0x400);
+  hostWrite (0x94, arg1);
+  hostWrite (0x98, arg2);
+  hostWrite (0x9c, arg3);
+  hostWrite (0x90, cmd);
+  uint64_t deadline = 0;
+  clock_interval_to_deadline (500, kMillisecondScale, &deadline);
+  while (!(read32 (gHost.hc, 0x20) & 0x400u) && mach_absolute_time () < deadline)
+    IODelay (50);
+  const bool uccs = (read32 (gHost.hc, 0x20) & 0x400u) != 0;
+  hostWrite (0x20, 0x400);
+  const uint32_t a2 = read32 (gHost.hc, 0x98);
+  const uint32_t a3 = read32 (gHost.hc, 0x9c);
+  if (outArg2) *outArg2 = a2;
+  if (outArg3) *outArg3 = a3;
+  return uccs && (a2 & 0xffu) == 0;
+}
+
+static bool hostUicCmd (uint32_t cmd, uint32_t arg1, uint32_t *outArg2)
+{
+  return hostUicCmd3 (cmd, arg1, 0, 0, outArg2, nullptr);
+}
+
+static bool hostSetGear (uint32_t targetGear, const char *why)
+{
+  (void) why;
+  if (!gHost.hc || targetGear < 1u || targetGear > 3u) return false;
+  uint32_t txValue = 0, rxValue = 0, status = 0;
+  if (!hostUicCmd3 (0x01, 0x15680000u, 0, 0, &status, &txValue) ||
+      !hostUicCmd3 (0x01, 0x15830000u, 0, 0, &status, &rxValue)) {
+    UFS_RECOVERY_LOG ("UFS_GEAR_SET failed why=%s stage=get hcs=%08x\n",
+                      why, read32 (gHost.hc, 0x30));
+    return false;
+  }
+  const uint32_t txGear = txValue & 0xffu;
+  const uint32_t rxGear = rxValue & 0xffu;
+  if (txGear <= targetGear && rxGear <= targetGear) return true;
+  if (!hostUicCmd3 (0x02, 0x15680000u, 0, targetGear, &status, nullptr) ||
+      !hostUicCmd3 (0x02, 0x15830000u, 0, targetGear, &status, nullptr)) {
+    UFS_RECOVERY_LOG ("UFS_GEAR_SET failed why=%s stage=set tx=%u rx=%u target=%u hcs=%08x\n",
+                      why, txGear, rxGear, targetGear, read32 (gHost.hc, 0x30));
+    return false;
+  }
+  hostWrite (0x20, 0x10);
+  if (!hostUicCmd3 (0x02, 0x15710000u, 0, 0x11, &status, nullptr)) {
+    UFS_RECOVERY_LOG ("UFS_GEAR_SET failed why=%s stage=pwrmode tx=%u rx=%u target=%u hcs=%08x\n",
+                      why, txGear, rxGear, targetGear, read32 (gHost.hc, 0x30));
+    return false;
+  }
+  uint64_t deadline = 0;
+  clock_interval_to_deadline (100, kMillisecondScale, &deadline);
+  while (!(read32 (gHost.hc, 0x20) & 0x10u) && mach_absolute_time () < deadline)
+    IODelay (50);
+  const bool upms = (read32 (gHost.hc, 0x20) & 0x10u) != 0;
+  hostWrite (0x20, 0x10);
+  const uint32_t upmcrs = (read32 (gHost.hc, 0x30) >> 8) & 7u;
+  UFS_RECOVERY_LOG ("UFS_GEAR_SET why=%s tx=%u rx=%u -> target=%u upmcrs=%u hcs=%08x\n",
+                    why, txGear, rxGear, targetGear, upmcrs, read32 (gHost.hc, 0x30));
+  (void) upmcrs;
+  return upms;
+}
+
+static void hostPrepareNopRetry (void)
+{
+  const uint32_t curIs = read32 (gHost.hc, 0x20);
+  if (curIs) hostWrite (0x20, curIs);
+  if (read32 (gHost.hc, 0x58) & hostSlotMask ()) {
+    hostWrite (0x5c, ~hostSlotMask ());
+    uint64_t deadline = 0;
+    clock_interval_to_deadline (10, kMillisecondScale, &deadline);
+    while ((read32 (gHost.hc, 0x58) & hostSlotMask ()) && mach_absolute_time () < deadline)
+      IODelay (10);
+    if (read32 (gHost.hc, 0x58) & hostSlotMask ())
+      hostAdvanceFreeSlot ("nop_retry");
+  }
+  gHost.poisoned = false;
+  gHost.ready = true;
+}
+
+static bool hostResetLink (const char *why)
+{
+  (void) why;
+  if (gInLinkReset || !gHost.hc || !gHost.virt) return false;
+  gInLinkReset = true;
+  ++gUfsLinkResets;
+
+  static uint8_t savedUcd[512];
+  memcpy (savedUcd, gHost.virt + kUcdOffset, sizeof (savedUcd));
+
+  const uint32_t hcsBefore = read32 (gHost.hc, 0x30);
+  uint32_t eprArg2 = 0xffffffffu, rstArg2 = 0xffffffffu;
+  uint32_t enArg2 = 0xffffffffu, lsArg2 = 0xffffffffu;
+  const char *qwhy = nullptr;
+  bool qok = false;
+  IOReturn nop = kIOReturnNotReady;
+  bool nopOk = false;
+  unsigned stage = 1;
+
+  for (unsigned attempt = 0; attempt < 2u && !nopOk; ++attempt) {
+    hostWrite (0x24, 0);
+    hostWrite (0x60, 0);
+    hostWrite (0x80, 0);
+    hostWaitRegister (0x60, 1, 0);
+    hostWaitRegister (0x80, 1, 0);
+
+    (void) read32 (gHost.hc, 0x38);
+    (void) read32 (gHost.hc, 0x3c);
+    (void) read32 (gHost.hc, 0x40);
+    (void) read32 (gHost.hc, 0x44);
+    (void) read32 (gHost.hc, 0x48);
+    hostWrite (0x20, read32 (gHost.hc, 0x20));
+
+    qwhy = nullptr;
+    qok = false;
+    hostUicCmd (0x15, 0, &eprArg2);  // DME_ENDPOINT_RESET
+    hostWrite (0x20, read32 (gHost.hc, 0x20));
+    IODelay (5000);
+    if (hostWaitRegister (0x30, 1, 1)) {
+      qok = hostStartQueue (&qwhy);
+      if (qok) {
+        for (unsigned retry = 0; retry < 5u; ++retry) {
+          hostPrepareNopRetry ();
+          nop = hostNop ();
+          if (nop == kIOReturnSuccess) {
+            nopOk = true;
+            break;
+          }
+          IODelay (10000);
+        }
+      }
+    }
+  }
+
+  if (nopOk && gUfsLinkResets >= 4u) hostSetGear (2u, "link_reset");
+
+  memcpy (gHost.virt + kUcdOffset, savedUcd, sizeof (savedUcd));
+  cacheCivac (gHost.virt + kUcdOffset, sizeof (savedUcd));
+  gInLinkReset = false;
+
+  if (nopOk) ++gUfsLinkResetsOk;
+  (void) rstArg2;
+  (void) enArg2;
+  (void) lsArg2;
+  (void) hcsBefore;
+  (void) stage;
+  UFS_RECOVERY_LOG ("UFS_LINK_RESET #%u ok=%d stage=%u why=%s hcs0=%08x hcs=%08x epr=%08x rst=%08x en=%08x ls=%08x q=%d nop=%08x is=%08x db=%08x\n",
+                    gUfsLinkResets, nopOk ? 1 : 0, stage, why, hcsBefore,
+                    read32 (gHost.hc, 0x30), eprArg2, rstArg2, enArg2, lsArg2,
+                    qok ? 1 : 0, static_cast<unsigned> (nop), read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x58));
+  return nopOk;
+}
+
 static bool hostRecoverSlot0 (const char *why)
 {
   (void) why;
@@ -149,14 +342,27 @@ static bool hostRecoverSlot0 (const char *why)
   if (!gHost.hc) return false;
   // UTRLCLR is only legal while the request list is running (JESD223C 5.4.4).
   if (!(read32 (gHost.hc, 0x60) & 1u)) return false;
-  hostWrite (0x5c, ~1u);
+  hostWrite (0x5c, ~hostSlotMask ());
   for (unsigned i = 0; i < 1000u; ++i) {
-    if (!(read32 (gHost.hc, 0x58) & 1u)) break;
+    if (!(read32 (gHost.hc, 0x58) & hostSlotMask ())) break;
     IODelay (10);
   }
   uint32_t db = read32 (gHost.hc, 0x58);
   uint32_t is = read32 (gHost.hc, 0x20);
-  if ((db & 1u) || (is & kUfsFatalStatus)) return false;
+  if ((db & hostSlotMask ()) || (is & kUfsFatalStatus)) {
+    const bool rotated = !(is & kUfsFatalStatus) && gUfsRecovery >= 2 && hostAdvanceFreeSlot (why);
+    if (rotated && !gInLinkReset && hostResetLink (why)) {
+      gHost.poisoned = false;
+      gHost.ready = true;
+      ++gUfsRecoverOk;
+      if (gUfsRecoverOk <= 8u)
+        UFS_RECOVERY_LOG ("UFS_RECOVER #%u why=%s db=%08x is=%08x rsr=%x poison=%u\n",
+                          gUfsRecoverOk, why, db, is,
+                          read32 (gHost.hc, 0x60), gUfsPoisonEvents);
+      return true;
+    }
+    return false;
+  }
   /* UTRLCLR releases only the host-side slot. A UIC_ERROR latched in IS is
    * write-one-to-clear; leaving it pending keeps the UniPro error state
    * visible across every requeue. Fatal bits were rejected above, so clear
@@ -171,7 +377,7 @@ static bool hostRecoverSlot0 (const char *why)
    * bounded recovery step; both are task-management requests, not writes. */
   if (gRootDiagnostic.type == 1) {
     uint8_t service = 0xff;
-    IOReturn tm = hostTaskManage (gRootDiagnostic.lun, 0, 0x01, &service);  // UFS_ABORT_TASK
+    IOReturn tm = hostTaskManage (gRootDiagnostic.lun, static_cast<uint8_t> (gActiveSlot), 0x01, &service);  // UFS_ABORT_TASK
     if (tm != kIOReturnSuccess || service != 0) {
       UFS_RECOVERY_LOG ("UFS_TM_ABORT failed result=%08x service=%02x; trying logical reset\n",
                         static_cast<unsigned> (tm), service);
@@ -181,7 +387,7 @@ static bool hostRecoverSlot0 (const char *why)
     if (tm != kIOReturnSuccess || service != 0) {
       UFS_RECOVERY_LOG ("UFS_TM recovery failed result=%08x service=%02x\n",
                         static_cast<unsigned> (tm), service);
-      return false;
+      if (!(gUfsRecovery >= 2 && hostResetLink (why))) return false;
     }
   }
   gHost.poisoned = false;
@@ -206,7 +412,7 @@ struct HardwareTransferPort {
   uint32_t doorbell () {
     uint32_t value = read32 (gHost.hc, 0x58);
     if (tracePoll == 1) NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT poll invalidate0 doorbell=%x\n", value);
-    return value;
+    return (value & hostSlotMask ()) ? 1u : 0u;
   }
   uint32_t interrupt () {
     uint32_t value = read32 (gHost.hc, 0x20);
@@ -215,8 +421,8 @@ struct HardwareTransferPort {
   }
   uint32_t completedOcs () {
     if (tracePoll == 1) NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT poll invalidate0 ocs=begin\n");
-    cacheInvalidate (gHost.virt, 64);
-    uint32_t value = *reinterpret_cast<volatile uint32_t *> (gHost.virt + 8) & 0xff;
+    cacheInvalidate (hostSlotUtrd (), 64);
+    uint32_t value = *reinterpret_cast<volatile uint32_t *> (hostSlotUtrd () + 8) & 0xff;
     if (tracePoll == 1) NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT poll invalidate0 ocs=%x\n", value);
     return value;
   }
@@ -257,7 +463,7 @@ static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t tim
   if (!timeoutUs || dataBytes > kDataMax || (dataBytes & 3) ||
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
   if (gHost.poisoned) return kIOReturnNotReady;
-  uint32_t doorbell = read32 (gHost.hc, 0x58);
+  uint32_t doorbell = read32 (gHost.hc, 0x58) & hostSlotMask ();
   uint32_t interrupt = read32 (gHost.hc, 0x20);
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT begin db=%x is=%x\n", doorbell, interrupt);
   if (doorbell != 0) {
@@ -285,7 +491,7 @@ static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t tim
   gRootDiagnostic.protocol = 0;
   gRootDiagnostic.residual = 0;
   gRootDiagnostic.sense = 0;
-  uint8_t *utrd = gHost.virt;
+  uint8_t *utrd = hostSlotUtrd ();
   uint64_t ucdPhys = gHost.phys + kUcdOffset;
   uint32_t *words = reinterpret_cast<uint32_t *> (utrd);
   for (unsigned index = 0; index < 8; index++) {
@@ -334,7 +540,7 @@ static IOReturn hostSubmit (uint32_t direction, uint32_t dataBytes, uint32_t tim
   gRootDiagnostic.timeoutUs = timeoutUs;
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT deadline=end value=%llx\n", port.deadline);
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT doorbell=begin\n");
-  hostWrite (0x58, 1);
+  hostWrite (0x58, hostSlotMask ());
   gRootDiagnostic.submitted = 1;
   NATIVE_UFS_TRACE ("NATIVE_UFS_SUBMIT doorbell=end\n");
   UfsTransferPoll state;
@@ -388,13 +594,13 @@ static bool hostClearUcd (void)
   gRootDiagnostic.startTick = gRootDiagnostic.lastTick = gRootDiagnostic.deadlineTick = 0;
   gRootDiagnostic.timeoutUs = 0;
   // Check before touching the command/response area, not just before ringing.
-  uint32_t doorbell = read32 (gHost.hc, 0x58);
+  uint32_t doorbell = read32 (gHost.hc, 0x58) & hostSlotMask ();
   if (doorbell != 0) {
     ufsPoisonNote ("clear_doorbell", doorbell, read32 (gHost.hc, 0x20), 0, 15);
     if (gUfsRecovery && hostRecoverSlot0 ("clear_doorbell")) {
       // Slot 0 released: the controller no longer owns the UCD, so clearing
       // and rebuilding it below is safe.
-      doorbell = read32 (gHost.hc, 0x58);
+      doorbell = read32 (gHost.hc, 0x58) & hostSlotMask ();
     } else {
       gHost.poisoned = true;
       gHost.ready = false;
@@ -527,9 +733,18 @@ static IOReturn hostScsiDir (uint8_t lun, const uint8_t *cdb, unsigned cdbLength
    * host slot is free.  Abort/reset that task and resubmit this command in
    * the driver; returning NotReady here is what turns one UFS timeout into a
    * permanent stream of APFS/dyld read failures. */
-  if (*scsiStatus == 0x28 && gUfsRecovery >= 2 && taskSetRetry < 3u &&
+  if ((*scsiStatus & 0xffu) == 0x28u && gUfsRecovery >= 2 && taskSetRetry < 3u &&
       hostRecoverSlot0 ("task_set_full")) {
     ufsRequeueNote (taskSetRetry + 1u, gRootDiagnostic.lba, 0x28);
+    return hostScsiDir (lun, cdb, cdbLength, direction, dataBytes, timeoutUs,
+                        scsiStatus, taskSetRetry + 1u);
+  }
+  if ((*scsiStatus & 0xffu) == 0x02u &&
+      ((gRootDiagnostic.sense >> 16) == 0x06u || (*scsiStatus >> 8) == 0x01u) &&
+      gUfsRecovery >= 2 && taskSetRetry < 3u) {
+    UFS_RECOVERY_LOG ("UFS_SCSI_RETRY lba=%llx scsi=%04x sense=%06x retry=%u\n",
+                      static_cast<unsigned long long> (gRootDiagnostic.lba),
+                      *scsiStatus, gRootDiagnostic.sense, taskSetRetry + 1u);
     return hostScsiDir (lun, cdb, cdbLength, direction, dataBytes, timeoutUs,
                         scsiStatus, taskSetRetry + 1u);
   }

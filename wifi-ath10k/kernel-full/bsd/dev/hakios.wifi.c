@@ -4410,7 +4410,7 @@ static bool
 icnss_power(bool on)
 {
 	static const char *const names[] = { "ldoa1", "ldoa14", "ldoc2", "ldoc10", "ldoc11" };
-	static const uint32_t millivolts[] = { 752, 1800, 1304, 3312, 3104 };
+	static const uint32_t millivolts[] = { 752, 1800, 1304, 3312, 3312 };
 	uint32_t addresses[15], values[15];
 	unsigned count = 0;
 	bool clock_done = true;

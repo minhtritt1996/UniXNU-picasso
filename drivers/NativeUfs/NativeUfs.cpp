@@ -1086,6 +1086,11 @@ static bool hostBringUp (const char **why)
   if (gRootDiagnosticEnabled) {
     IOLog ("NATIVE_UFS_BRINGUP nop=ok\n");
   }
+  unsigned ufsGear = 0;
+  PE_parse_boot_argn ("ufsgear", &ufsGear, sizeof (ufsGear));
+  if (ufsGear == 1u || ufsGear == 2u) {
+    hostSetGear (ufsGear, "bringup");
+  }
   uint32_t power = 0;
   gRootDiagnostic.stage = "power mode query";
   IOLog ("NATIVE_UFS_BRINGUP power_query begin opcode=03 idn=02\n");
