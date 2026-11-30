@@ -1833,7 +1833,7 @@ station_apply_ps(struct lx_radio *radio, int mode)
 	bool ps;
 	int timeout;
 
-	if (lx_os_option("wifi_ps_off")) {
+	if (!lx_os_option("wifi_ps_on") || lx_os_option("wifi_ps_off")) {
 		mode = 0;
 	}
 	if (mode < 0 || mode > 4) {
@@ -2154,7 +2154,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->signal = target->signal;
 	radio->joined = true;
 	lx_os_net_link(1);
-	station_apply_ps(radio, radio->ps_mode_set ? radio->ps_mode : 1);
+	station_apply_ps(radio, radio->ps_mode_set ? radio->ps_mode : 0);
 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass\n");
 #if 0
 	printf("lx: DIAGTX mode=%s keyidx=%u\n", radio->native_wifi ? "native-qos" : "ethernet-encap",
