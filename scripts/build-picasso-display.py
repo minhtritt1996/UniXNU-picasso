@@ -255,7 +255,8 @@ def main():
                ROOT / 'kits/picasso/PicassoSmp2pDevice.cpp', ROOT / 'kits/picasso/PicassoAdspBoot.cpp',
                ROOT / 'kits/picasso/PicassoAudioService.cpp', ROOT / 'kits/picasso/PicassoMicService.cpp',
                ROOT / 'kits/picasso/PicassoMicHardware.cpp', ROOT / 'kits/picasso/PicassoMicPower.cpp',
-               ROOT / 'kits/picasso/PicassoGlink.cpp', ROOT / 'kits/picasso/PicassoRpcDma.cpp', ROOT / 'kits/picasso/PicassoRpcFs.cpp']
+               ROOT / 'kits/picasso/PicassoGlink.cpp', ROOT / 'kits/picasso/PicassoRpcDma.cpp', ROOT / 'kits/picasso/PicassoRpcFs.cpp',
+               ROOT / 'kits/picasso/PicassoVenus.cpp']
     audit = None
     for source in sources:
         obj = out / (source.stem + '.o')
@@ -266,7 +267,7 @@ def main():
         if source.stem == 'NativeLegacyDisplay':
             audit = audit_object(platform, native, obj, slots, aliases, names)
             platform.write_json(out / 'object-audit.json', audit)
-        if source.stem in ('NativeLegacyDisplay', 'NativeKeyStoreEvents', 'PicassoAccelerator', 'NativeGOPPresenter', 'PicassoBrightness', 'PicassoAudioService'):
+        if source.stem in ('NativeLegacyDisplay', 'NativeKeyStoreEvents', 'PicassoAccelerator', 'NativeGOPPresenter', 'PicassoBrightness', 'PicassoAudioService', 'PicassoVenus'):
             late = out / (source.stem + '.late.o')
             objcopy = shutil.which('llvm-objcopy')
             require(objcopy, 'llvm-objcopy required')
@@ -306,7 +307,8 @@ def main():
                 ROOT / 'kits/picasso/PicassoApr.h', ROOT / 'kits/picasso/PicassoAudioPins.h', ROOT / 'kits/picasso/PicassoTfa.h', ROOT / 'kits/picasso/PicassoQrtr.h', ROOT / 'kits/picasso/PicassoQmi.h', ROOT / 'kits/picasso/PicassoServloc.h', ROOT / 'kits/picasso/PicassoTftp.h',
                 ROOT / 'kits/picasso/PicassoRpcFs.h', ROOT / 'kits/picasso/PicassoRpcStock.inc',
                 ROOT / 'kits/picasso/PicassoFastrpc.h', ROOT / 'kits/picasso/PicassoPlayback.h', ROOT / 'kits/picasso/PicassoPlaybackApr.h', ROOT / 'kits/picasso/PicassoPcm.h', ROOT / 'kits/picasso/PicassoRpcDma.h',
-                ROOT / 'kits/picasso/PicassoSmemLock.h']
+                ROOT / 'kits/picasso/PicassoSmemLock.h',
+                ROOT / 'kits/picasso/PicassoVenusAbi.h', ROOT / 'kits/picasso/PicassoVenusHfi.h', ROOT / 'kits/picasso/PicassoVenusSmmu.h']
     sources += [ROOT / 'drivers/NativeAdreno/OriginalAcceleratorABI.h', ROOT / 'drivers/NativeUfs/FirmwareWindow.h',
                 ROOT / 'drivers/NativeAdrenoPicasso/PicassoRpmh.h', ROOT / 'drivers/NativeAdrenoPicasso/PicassoPas.h']
     pending = Path(tempfile.mkdtemp(prefix='qualified-display-', dir=out)) / 'libNativeLegacyDisplay.late.a'

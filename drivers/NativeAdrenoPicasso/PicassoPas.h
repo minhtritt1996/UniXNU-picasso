@@ -35,4 +35,29 @@ static inline int picasso_pas_execute(const PicassoPasIo *io, unsigned command,
 extern "C" int picasso_pas_acquire(void);
 extern "C" void picasso_pas_release(bool uncertain);
 extern "C" int picasso_pas_adsp(unsigned command, uint64_t address, uint64_t bytes);
+static inline int picasso_pas_execute_peripheral(const PicassoPasIo *io, uint32_t peripheral,
+    uint64_t expectedAddress, uint64_t expectedBytes, unsigned command,
+    uint64_t address, uint64_t bytes, PicassoPasReply *reply) {
+    if (!io || !io->call || !io->delay || !reply) return -22;
+    if (command != 1 && command != 2 && command != 5 && command != 6) return -22;
+    if ((command == 1 && (address != 0x8bc18000 || bytes)) ||
+        (command == 2 && (address != expectedAddress || bytes != expectedBytes)) ||
+        (command >= 5 && (address || bytes))) return -22;
+    const uint32_t arginfo = command == 1 ? 0x82 : command == 2 ? 3 : 1;
+    const uint32_t function = 0x42000200 | command;
+    unsigned interrupted = 0;
+    for (unsigned busy = 0; busy < 68; ++busy) {
+        *reply = io->call(io->context, function, arginfo, peripheral, address, bytes, 0, true);
+        while (reply->a0 == 1) {
+            if (++interrupted > 64) return -115;
+            io->delay(io->context, 1);
+            *reply = io->call(io->context, 1, arginfo, peripheral, address, bytes, reply->a6, false);
+        }
+        if (reply->a0 != uint32_t(-12)) return reply->a0 ? -5 : reply->a1 ? -13 : 0;
+        io->delay(io->context, 30);
+    }
+    return -16;
+}
+extern "C" int picasso_pas_venus(unsigned command, uint64_t address, uint64_t bytes);
+extern "C" int picasso_scm_video_set_state(uint32_t state);
 #endif

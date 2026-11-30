@@ -1,0 +1,145 @@
+--- a/osfmk/ipc/ipc_policy.c
++++ b/osfmk/ipc/ipc_policy.c
+@@ -534,5 +534,11 @@
+ 	if (!ip_enforce_msg_filtering(remote_port)) {
+ 		return MACH_MSG_SUCCESS;
+ 	}
++
++	struct proc *curp = current_proc();
++	const char *pname = curp ? proc_name_address(curp) : NULL;
++	if (pname != NULL && strncmp(pname, "com.apple.WebKit", 16) == 0) {
++		return MACH_MSG_SUCCESS;
++	}
+ 
+ 	ip_mq_lock(remote_port);
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -597,11 +597,17 @@
+ 	    idx != KOBJ_IDX_NOT_SET &&
+ 	    !bitstr_test(filter_mask, idx) &&
+ 	    mac_task_kobj_msg_evaluate != NULL) {
+-		/* Not in filter mask, evaluate policy. */
+-		kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
+-		    request_msgh_id, idx);
+-		if (kr != KERN_SUCCESS) {
+-			ipc_kobject_set_reply_error_status(reply, kr);
+-			goto skip_kobjcall;
++		const char *pname = curproc ? proc_name_address(curproc) : NULL;
++		if (pname != NULL && strncmp(pname, "com.apple.WebKit", 16) == 0 &&
++		    (idx == 118 || (request_msgh_id >= 2800 && request_msgh_id < 3000))) {
++			/* Allow WebKit.GPU IOKit/MIG calls for NativeAdreno Metal */
++		} else {
++			/* Not in filter mask, evaluate policy. */
++			kern_return_t kr = mac_task_kobj_msg_evaluate(curproc,
++			    request_msgh_id, idx);
++			if (kr != KERN_SUCCESS) {
++				ipc_kobject_set_reply_error_status(reply, kr);
++				goto skip_kobjcall;
++			}
+ 		}
+ 	}
+ #endif /* CONFIG_MACF */
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2820,5 +2820,18 @@
+ /* PICASSO_SERVICE_TRACE_END */
+ 
++static void
++picasso_alias_appleclcd(OSDictionary * dict)
++{
++	OSString * provider = OSDynamicCast(OSString, dict->getObject("IOProviderClass"));
++	if (provider && (provider->isEqualTo("AppleCLCD") || provider->isEqualTo("AppleCLCD2"))) {
++		const OSSymbol * sym = OSSymbol::withCString("IOMobileFramebufferLegacy");
++		if (sym) {
++			dict->setObject("IOProviderClass", sym);
++			sym->release();
++		}
++	}
++}
++
+ static kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+@@ -2844,6 +2857,7 @@
+ #endif
+ /* PICASSO_SERVICE_TRACE_END */
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
++		picasso_alias_appleclcd(dict);
+ 		*existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
+ 		kr = kIOReturnSuccess;
+ /* PICASSO_SERVICE_TRACE_BEGIN */
+@@ -2956,6 +2970,7 @@
+ #endif
+ /* PICASSO_SERVICE_TRACE_END */
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
++		picasso_alias_appleclcd(dict);
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
+ /* PICASSO_SERVICE_TRACE_BEGIN */
+
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1582,6 +1582,55 @@
+ 		printf("PICASSO_INJECT dyld policy pid=%d old=%llx new=%llx result=%d\n",
+ 		    proc_getpid(p), (unsigned long long)original, (unsigned long long)flags, result);
+ }
++
++static int
++picasso_video_sandbox_allow(proc_t p, int call, const char *policy, user_addr_t arg, int error)
++{
++	if (strcmp(policy, "Sandbox") != 0) return error;
++	if (error == EPERM && call != 2) {
++		char cname[32] = {};
++		proc_name(proc_getpid(p), cname, sizeof(cname));
++		static unsigned other_reports;
++		if (__atomic_fetch_add(&other_reports, 1, __ATOMIC_RELAXED) < 8)
++			printf("PICASSO_VIDEO sandbox other call=%d proc=%s\n", call, cname);
++	}
++	if ((error != 0 && error != EPERM) || call != 2) return error;
++	uint64_t a[6] = {};
++	if (arg == 0 || copyin(arg, a, sizeof(a)) != 0) return error;
++	if (a[2] == 0 || a[4] == 0) return error;
++	if (error == 0) {
++		if (a[0] == 0) return error;
++		uint64_t cur = 0;
++		if (copyin((user_addr_t)a[0], &cur, sizeof(cur)) != 0 || cur == 0) return error;
++	}
++	char op[32] = {};
++	size_t olen = 0;
++	if (copyinstr((user_addr_t)a[2], op, sizeof(op), &olen) != 0 || strcmp(op, "mach-lookup") != 0) return error;
++	char svc[64] = {};
++	size_t slen = 0;
++	if (copyinstr((user_addr_t)a[4], svc, sizeof(svc), &slen) != 0) return error;
++	if (strcmp(svc, "com.apple.CARenderServer") != 0 && strcmp(svc, "com.apple.WebKit.GPU") != 0) return error;
++	int pid;
++	if ((a[5] & 0x80000000ULL) == 0) {
++		pid = (int)a[1];
++	} else {
++		audit_token_t tok = {};
++		if (a[1] == 0 || copyin((user_addr_t)a[1], &tok, sizeof(tok)) != 0) return error;
++		pid = (int)tok.val[5];
++	}
++	if (pid <= 0) return error;
++	char tname[32] = {};
++	proc_name(pid, tname, sizeof(tname));
++	if (strcmp(tname, "MobileSafari") != 0 && strncmp(tname, "com.apple.WebKit", 16) != 0) return error;
++	if (a[0] != 0) {
++		uint64_t zero = 0;
++		copyout(&zero, (user_addr_t)a[0], sizeof(zero));
++	}
++	static unsigned reports;
++	if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 16)
++		printf("PICASSO_VIDEO sandbox allow proc=%s pid=%d op=%s svc=%s err=%d\n", tname, pid, op, svc, error);
++	return 0;
++}
+ #endif
+ 
+ int
+@@ -1640,6 +1675,7 @@
+ done:
+ #if DEVELOPMENT || DEBUG
+ 	picasso_dyld_path_policy(p, uap->call, target, uap->arg, error);
++	error = picasso_video_sandbox_allow(p, uap->call, target, uap->arg, error);
+ #endif
+ 	return error;
+ }

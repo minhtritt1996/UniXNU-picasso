@@ -1,6 +1,22 @@
 --- a/ath10k/mac.c
 +++ b/ath10k/mac.c
-@@ -9869,6 +9869,7 @@
+@@ -1995,6 +1995,15 @@
+ 				    arvif->vdev_id, ret);
+ 			return ret;
+ 		}
++		(void)ath10k_wmi_set_sta_ps_param(ar, arvif->vdev_id,
++						  WMI_STA_PS_PARAM_RX_WAKE_POLICY,
++						  WMI_STA_PS_RX_WAKE_POLICY_WAKE);
++		(void)ath10k_wmi_set_sta_ps_param(ar, arvif->vdev_id,
++						  WMI_STA_PS_PARAM_TX_WAKE_THRESHOLD,
++						  WMI_STA_PS_TX_WAKE_THRESHOLD_ALWAYS);
++		(void)ath10k_wmi_set_sta_ps_param(ar, arvif->vdev_id,
++						  WMI_STA_PS_PARAM_PSPOLL_COUNT,
++						  WMI_STA_PS_PSPOLL_COUNT_NO_MAX);
+ 	} else {
+ 		psmode = WMI_STA_PS_MODE_DISABLED;
+ 	}
+@@ -9869,6 +9878,7 @@
  #define WRD_METHOD "WRDD"
  #define WRDD_WIFI  (0x07)
  

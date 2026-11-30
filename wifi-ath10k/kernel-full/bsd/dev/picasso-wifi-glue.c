@@ -19,6 +19,7 @@
 #include <mach/mach_types.h>
 #include <kern/clock.h>
 #include <kern/kalloc.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -354,37 +355,121 @@ hakios_cell_attach(void)
 	printf("LX: cellular attach skipped on picasso (WiFi-only)\n");
 }
 
-/* raphael's GICv3 driver lives in its patched XNU, not in the stock picasso
- * kernel. The CE lines are also Secure Group 0 on this boot chain, so the
- * non-secure kernel cannot reconfigure them as real GIC interrupts. Instead
- * of dead stubs (which leave ath10k with no CE completions), invoke the lx
- * interrupt stub from a 1 ms polling thread. That stub is not evidence by
- * itself: ath10k's SNOC handler must first see a ring advance in coherent
- * DDR before it is allowed to touch CE/WCN MMIO. */
+/* Wire Picasso's real 12 WCN3990 CE GICv3 SPIs (picasso.dts:7305, INTID = 32 + SPI)
+ * via armcpu_spi_attach(), while keeping a non-coalesced TIMEOUT_URGENCY_REAL_TIME
+ * fallback poller for any CE line that cannot be configured as NS Group 1 (or when
+ * wifi_ce_irq=0 is passed for A/B testing). Virtual INTIDs 446..457 from host.c
+ * are preserved at the hakios.lx.c boundary so lx_irq_arrived() keeps vector 0..11. */
+extern int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+    uint32_t *readback, uint64_t *router) __attribute__((weak_import));
+extern int armcpu_spi_mask(uint32_t intid, bool masked) __attribute__((weak_import));
+extern uint64_t armcpu_spi_count(uint32_t intid) __attribute__((weak_import));
+
+#define PICASSO_CE_VIRT_BASE 446u
+#define PICASSO_CE_COUNT     12u
+static const uint32_t picasso_ce_hw_intid[PICASSO_CE_COUNT] = {
+	32u + 0x084u, /* CE0  = 164 */
+	32u + 0x051u, /* CE1  = 113 */
+	32u + 0x19fu, /* CE2  = 447 */
+	32u + 0x1a0u, /* CE3  = 448 */
+	32u + 0x1a1u, /* CE4  = 449 */
+	32u + 0x056u, /* CE5  = 118 */
+	32u + 0x05eu, /* CE6  = 126 */
+	32u + 0x060u, /* CE7  = 128 */
+	32u + 0x052u, /* CE8  = 114 */
+	32u + 0x077u, /* CE9  = 151 */
+	32u + 0x078u, /* CE10 = 152 */
+	32u + 0x057u, /* CE11 = 119 */
+};
+
+static inline uint32_t
+picasso_ce_translate_intid(uint32_t intid)
+{
+	if (intid >= PICASSO_CE_VIRT_BASE && intid < PICASSO_CE_VIRT_BASE + PICASSO_CE_COUNT) {
+		return picasso_ce_hw_intid[intid - PICASSO_CE_VIRT_BASE];
+	}
+	return intid;
+}
+
+static inline bool
+picasso_spi_level_configured(uint32_t readback)
+{
+	return (readback & 6u) == 2u && ((readback >> 8) & 0xffu) == 0xa0u &&
+	       ((readback & 1u) || (readback & (1u << 16)));
+}
+
 #define GIC_POLL_SLOTS 64
 struct gic_poll_slot {
 	uint32_t intid;
+	uint32_t hw_intid;
 	void   (*handler)(void *context, uint32_t intid);
 	void    *context;
 	volatile bool enabled;
+	bool     hw_irq;
+	bool     hw_attached;
 	uint64_t count;
 };
 static struct gic_poll_slot gic_poll_slots[GIC_POLL_SLOTS];
 static thread_t gic_poll_thread;
 
 static void
+gic_spi_dispatch(void *argument)
+{
+	struct gic_poll_slot *slot = argument;
+	void (*handler)(void *, uint32_t) = slot->handler;
+
+	if (!slot->enabled || handler == NULL) {
+		if (slot->hw_irq && armcpu_spi_mask != NULL) {
+			(void)armcpu_spi_mask(slot->hw_intid, true);
+		}
+		return;
+	}
+	slot->count++;
+	handler(slot->context, slot->intid);
+}
+
+static void
 gic_poll_runs(__unused void *argument, __unused wait_result_t result)
 {
-	for (;;) {
+	uint32_t poll_us = 250;
+
+	(void)PE_parse_boot_argn("wifi_ce_poll_us", &poll_us, sizeof(poll_us));
+	if (poll_us < 100) poll_us = 100;
+	if (poll_us > 5000) poll_us = 5000;
+
+	for (uint32_t tick = 0;; tick++) {
+		bool need_fast_poll = false;
+
 		for (unsigned i = 0; i < GIC_POLL_SLOTS; i++) {
 			struct gic_poll_slot *slot = &gic_poll_slots[i];
 
-			if (slot->enabled && slot->handler != NULL) {
+			if (!slot->enabled || slot->handler == NULL) {
+				continue;
+			}
+			if (slot->hw_irq) {
+				uint64_t hw_cnt = armcpu_spi_count != NULL ? armcpu_spi_count(slot->hw_intid) : 0;
+
+				if (hw_cnt == 0) {
+					need_fast_poll = true;
+					if ((tick & 3u) == 0) {
+						slot->count++;
+						slot->handler(slot->context, slot->intid);
+					}
+				}
+			} else {
+				need_fast_poll = true;
 				slot->count++;
 				slot->handler(slot->context, slot->intid);
 			}
 		}
-		delay_for_interval(1000, NSEC_PER_USEC);
+
+		uint32_t sleep_us = need_fast_poll ? poll_us : 100000u;
+		uint64_t deadline;
+
+		clock_interval_to_deadline(sleep_us, NSEC_PER_USEC, &deadline);
+		assert_wait_deadline_with_leeway((event_t)&gic_poll_thread, THREAD_UNINT,
+		    TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+		thread_block(THREAD_CONTINUE_NULL);
 	}
 }
 
@@ -403,32 +488,83 @@ kern_return_t
 gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context)
 {
 	struct gic_poll_slot *slot;
+	uint32_t hw_intid = picasso_ce_translate_intid(intid);
+	uint32_t ce_irq_on = 1;
+	uint32_t readback = 0;
+	uint64_t router = 0;
 
 	(void)edge;
 	if (handler == NULL) return KERN_INVALID_ARGUMENT;
+	(void)PE_parse_boot_argn("wifi_ce_irq", &ce_irq_on, sizeof(ce_irq_on));
+
 	if ((slot = gic_poll_find(intid)) == NULL) {
 		for (unsigned i = 0; i < GIC_POLL_SLOTS; i++) {
-			if (gic_poll_slots[i].intid == 0) {
+			if (gic_poll_slots[i].intid == 0 && gic_poll_slots[i].hw_attached &&
+			    gic_poll_slots[i].hw_intid == hw_intid) {
+				slot = &gic_poll_slots[i];
+				break;
+			}
+		}
+	}
+	if (slot == NULL) {
+		for (unsigned i = 0; i < GIC_POLL_SLOTS; i++) {
+			if (gic_poll_slots[i].intid == 0 && !gic_poll_slots[i].hw_attached) {
 				slot = &gic_poll_slots[i];
 				break;
 			}
 		}
 	}
 	if (slot == NULL) return KERN_RESOURCE_SHORTAGE;
+
 	slot->intid = intid;
+	slot->hw_intid = hw_intid;
 	slot->handler = handler;
 	slot->context = context;
 	slot->count = 0;
-	slot->enabled = true;
+	slot->enabled = false;
+	slot->hw_irq = false;
+
+	if (ce_irq_on != 0 && armcpu_spi_attach != NULL && hw_intid >= 32u) {
+		int rc = 0;
+
+		if (!slot->hw_attached) {
+			rc = armcpu_spi_attach(hw_intid, false, gic_spi_dispatch, slot, &readback, &router);
+			if (rc == 0) {
+				slot->hw_attached = true;
+			}
+		} else {
+			/* Re-attach after detach: treat as configured if previously attached. */
+			readback = 0xa003u;
+		}
+		if (armcpu_spi_mask != NULL && slot->hw_attached) {
+			(void)armcpu_spi_mask(hw_intid, true);
+		}
+		if (rc == 0 && picasso_spi_level_configured(readback)) {
+			slot->hw_irq = true;
+			printf("LX: GIC CE%u (virt %u -> hw INTID %u) real IRQ attached (readback=%#x router=%#llx)\n",
+			    intid >= PICASSO_CE_VIRT_BASE ? intid - PICASSO_CE_VIRT_BASE : intid,
+			    intid, hw_intid, readback, (unsigned long long)router);
+		} else {
+			printf("LX: GIC CE%u (virt %u -> hw INTID %u) fallback RT poller (rc=%d readback=%#x)\n",
+			    intid >= PICASSO_CE_VIRT_BASE ? intid - PICASSO_CE_VIRT_BASE : intid,
+			    intid, hw_intid, rc, readback);
+		}
+	} else {
+		printf("LX: GIC SPI %u (hw INTID %u) attached to RT poller (wifi_ce_irq=%u)\n",
+		    intid, hw_intid, ce_irq_on);
+	}
+
 	if (gic_poll_thread == THREAD_NULL) {
 		if (kernel_thread_start(gic_poll_runs, NULL, &gic_poll_thread) != KERN_SUCCESS) {
 			gic_poll_thread = THREAD_NULL;
-			return KERN_FAILURE;
+			if (!slot->hw_irq) {
+				return KERN_FAILURE;
+			}
+		} else {
+			thread_set_thread_name(gic_poll_thread, "wifi-gic-poll");
+			thread_deallocate(gic_poll_thread);
 		}
-		thread_set_thread_name(gic_poll_thread, "wifi-gic-poll");
-		thread_deallocate(gic_poll_thread);
 	}
-	printf("LX: GIC SPI %u attached to 1 ms poller\n", intid);
 	return KERN_SUCCESS;
 }
 
@@ -436,14 +572,24 @@ void
 gic_v3_spi_mask(uint32_t intid)
 {
 	struct gic_poll_slot *slot = gic_poll_find(intid);
-	if (slot != NULL) slot->enabled = false;
+	if (slot != NULL) {
+		slot->enabled = false;
+		if (slot->hw_irq && armcpu_spi_mask != NULL) {
+			(void)armcpu_spi_mask(slot->hw_intid, true);
+		}
+	}
 }
 
 void
 gic_v3_spi_unmask(uint32_t intid)
 {
 	struct gic_poll_slot *slot = gic_poll_find(intid);
-	if (slot != NULL) slot->enabled = true;
+	if (slot != NULL) {
+		slot->enabled = true;
+		if (slot->hw_irq && armcpu_spi_mask != NULL) {
+			(void)armcpu_spi_mask(slot->hw_intid, false);
+		}
+	}
 }
 
 void
@@ -452,7 +598,12 @@ gic_v3_spi_detach(uint32_t intid)
 	struct gic_poll_slot *slot = gic_poll_find(intid);
 	if (slot != NULL) {
 		slot->enabled = false;
+		if (slot->hw_attached && armcpu_spi_mask != NULL) {
+			(void)armcpu_spi_mask(slot->hw_intid, true);
+		}
 		slot->handler = NULL;
+		slot->context = NULL;
+		slot->hw_irq = false;
 		slot->intid = 0;
 	}
 }
@@ -461,5 +612,11 @@ uint64_t
 gic_v3_spi_count(uint32_t intid)
 {
 	struct gic_poll_slot *slot = gic_poll_find(intid);
-	return slot != NULL ? slot->count : 0;
+	if (slot == NULL) {
+		return 0;
+	}
+	if (slot->hw_irq && armcpu_spi_count != NULL) {
+		return armcpu_spi_count(slot->hw_intid);
+	}
+	return slot->count;
 }

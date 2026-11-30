@@ -141,6 +141,8 @@ struct lx_radio {
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;
 	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
+	int ps_mode;				/* APPLE80211_POWERSAVE_MODE_* (default 1 = Fast Dynamic PS) */
+	bool ps_mode_set;
 	int8_t signal;				/* dBm, of the last beacon of the network joined */
 	int last_error;
 	unsigned sent, sent_lost, received, received_group, eapol, rekeys;
@@ -1825,6 +1827,53 @@ diagnostic_arp_probe(struct lx_radio *radio, bool group, unsigned total, unsigne
  * that was joined before is left first. The access point is the one a scan has heard best --
  * the last scan, if that heard the network, or one made now.
  */
+static void
+station_apply_ps(struct lx_radio *radio, int mode)
+{
+	bool ps;
+	int timeout;
+
+	if (lx_os_option("wifi_ps_off")) {
+		mode = 0;
+	}
+	if (mode < 0 || mode > 4) {
+		mode = 1;
+	}
+	switch (mode) {
+	case 0: /* APPLE80211_POWERSAVE_MODE_DISABLED */
+	case 3: /* APPLE80211_POWERSAVE_MODE_MAX_THROUGHPUT */
+		ps = false;
+		timeout = 0;
+		break;
+	case 4: /* APPLE80211_POWERSAVE_MODE_MAX_POWERSAVE */
+		ps = true;
+		timeout = 50;
+		break;
+	case 1: /* APPLE80211_POWERSAVE_MODE_80211 (Fast Dynamic PS) */
+	case 2: /* APPLE80211_POWERSAVE_MODE_VENDOR */
+	default:
+		ps = true;
+		timeout = 200;
+		break;
+	}
+	radio->ps_mode = mode;
+	radio->ps_mode_set = true;
+	if (radio->vif == NULL) {
+		return;
+	}
+	radio->hw.conf.dynamic_ps_timeout = timeout;
+	radio->vif->cfg.ps = ps;
+	if (ps) {
+		radio->hw.conf.flags |= IEEE80211_CONF_PS;
+	} else {
+		radio->hw.conf.flags &= ~IEEE80211_CONF_PS;
+	}
+	if (radio->joined) {
+		bss_changed(radio, BSS_CHANGED_PS);
+	}
+	lx_tell("lx: powersave mode=%d -> ps=%d dynamic_ps_timeout=%d ms\n", mode, ps ? 1 : 0, timeout);
+}
+
 static int
 station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 {
@@ -2105,6 +2154,7 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	radio->signal = target->signal;
 	radio->joined = true;
 	lx_os_net_link(1);
+	station_apply_ps(radio, radio->ps_mode_set ? radio->ps_mode : 1);
 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass\n");
 #if 0
 	printf("lx: DIAGTX mode=%s keyidx=%u\n", radio->native_wifi ? "native-qos" : "ethernet-encap",
@@ -2374,6 +2424,18 @@ boundary_channels(struct hakios_sta_channel *channels, unsigned most)
 	return (count);
 }
 
+static int
+boundary_powersave(int mode)
+{
+	struct lx_radio *radio = the_radio;
+
+	if (radio == NULL || !radio->registered) {
+		return (ENXIO);
+	}
+	station_apply_ps(radio, mode);
+	return (0);
+}
+
 static struct hakios_sta_ops boundary = {
 	.power = boundary_power,
 	.scan = boundary_scan,
@@ -2382,6 +2444,7 @@ static struct hakios_sta_ops boundary = {
 	.leave = boundary_leave,
 	.state = boundary_state,
 	.channels = boundary_channels,
+	.powersave = boundary_powersave,
 };
 
 /*

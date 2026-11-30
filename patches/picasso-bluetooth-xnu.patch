@@ -1,0 +1,427 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7549,6 +7549,10 @@
+ volatile int native_gpu_addon3_status = -1;
+ volatile int picasso_audio_addon_mask = 0;
+ volatile int picasso_venus_addon_mask = 0;
++volatile int picasso_bt_addon_mask = 0;
++static uint8_t picasso_bt_runtime_hashes[2][32];
++static uint64_t picasso_bt_runtime_sizes[2];
++static unsigned picasso_bt_runtime_ready;
+ static void
+ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const char *source, size_t source_size,
+     const char *point, size_t point_size, const char *visible, const char *own, volatile int *stage, volatile int *status)
+@@ -7780,6 +7784,15 @@
+ 		if (!strcmp(name, "audio-route/VirtualAudio.plugin/Info.plist") && mode == 0644) picasso_audio_addon_mask |= 4;
+ 		if (!strcmp(name, "audio-route/VirtualAudio.plugin/VirtualAudio") && mode == 0755) picasso_audio_addon_mask |= 8;
+ 		if (!strcmp(name, "videodecoders/ExampleIPB.videodecoder") && mode == 0755) picasso_venus_addon_mask |= 1;
++		if (!strcmp(name, "bluetooth-bin/bluetoothd") && mode == 0755) picasso_bt_addon_mask |= 1;
++		if (!strcmp(name, "bluetooth-bin/BlueTool") && mode == 0755) picasso_bt_addon_mask |= 2;
++		if (!strcmp(name, "ui/PicassoBTType0.dylib") && mode == 0644) picasso_bt_addon_mask |= 4;
++		if (!strcmp(name, "ui/PicassoBTAudio.dylib") && mode == 0644) picasso_bt_addon_mask |= 8;
++		if (!strcmp(name, "bluetooth-firmware/crbtfw32.tlv") && mode == 0644) picasso_bt_addon_mask |= 16;
++		if (!strcmp(name, "bluetooth-firmware/crnv32.bin") && mode == 0644) picasso_bt_addon_mask |= 32;
++		if (!strcmp(name, "bluetooth-firmware/crnv32u.bin") && mode == 0644) picasso_bt_addon_mask |= 64;
++		if (!strcmp(name, "audio/BTAudioHALPlugin.driver/Info.plist") && mode == 0644) picasso_bt_addon_mask |= 128;
++		if (!strcmp(name, "audio/BTAudioHALPlugin.driver/BTAudioHALPlugin") && mode == 0755) picasso_bt_addon_mask |= 256;
+ 		for (uint32_t k = 0; k + 1 < name_bytes - 1; ++k) {
+ 			if (name[k] == '.' && name[k + 1] == '.') {
+ 				native_gpu_addon_error = EINVAL;
+@@ -7809,7 +7822,11 @@
+ 		at += (name_bytes + 7) & ~7ULL;
+ 		if (!strcmp(name, "addons/NativeAdrenoMetal.publish")) saw_publish = true;
+ 		if (!strcmp(name, "addons/NativeAdrenoMetal.clients")) saw_clients = true;
+-		snprintf(path, sizeof(path), "/private/var/ngpu/%s", name);
++		if (!strcmp(name, "ui/PicassoBTType0.dylib") || !strcmp(name, "ui/PicassoBTAudio.dylib")) {
++			snprintf(path, sizeof(path), "/private/var/ngpu/bluetooth-lib/%s", name + 3);
++		} else {
++			snprintf(path, sizeof(path), "/private/var/ngpu/%s", name);
++		}
+ 		uint8_t *data = kalloc_data(size ? size : 1, Z_WAITOK);
+ 		int error = data ? native_gpu_addon_inflate(addon + at, packed, data, size) : ENOMEM;
+ 		if (!error) {
+@@ -7818,6 +7835,18 @@
+ 				error = native_gpu_addon_write(path, data, size, mode, ctx);
+ 			}
+ 		}
++		if (!strcmp(name, "bluetooth-bin/bluetoothd") || !strcmp(name, "bluetooth-bin/BlueTool")) {
++			unsigned bt_idx = !strcmp(name, "bluetooth-bin/BlueTool") ? 1 : 0;
++			if (!data || !size || size > 16 * 1024 * 1024 || error > 0) {
++				native_gpu_addon_error = EAUTH;
++			} else {
++				SHA256_CTX bt_sha;
++				SHA256_Init(&bt_sha);
++				SHA256_Update(&bt_sha, data, (size_t)size);
++				SHA256_Final(picasso_bt_runtime_hashes[bt_idx], &bt_sha);
++				picasso_bt_runtime_sizes[bt_idx] = size;
++			}
++		}
+ 		if (data) {
+ 			kfree_data(data, size ? size : 1);
+ 		}
+@@ -9927,10 +9956,17 @@
+     static const char *const keys[] = {
+         "<key>com.apple.bluetoothd</key>",
+         "<key>com.apple.wifid</key>",
++        "<key>com.apple.BTServer.avrcp</key>",
++        "<key>com.apple.BTServer.le</key>",
++        "<key>com.apple.BTServer.map</key>",
++        "<key>com.apple.BTServer.pbap</key>",
++        "<key>com.apple.BluetoothUIService</key>",
++        "<key>com.apple.bluetoothuserd</key>",
++        "<key>com.apple.mobile.lockdown</key>",
+     };
+     size_t k, i;
+ 
+-    for (k = 0; k < 2; ++k) {
++    for (k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k) {
+         size_t n = strlen(keys[k]);
+         for (i = 0; i + n <= size; ++i)
+             if (!memcmp(bytes + i, keys[k], n)) return 0;
+@@ -10000,10 +10036,24 @@
+     static const char *const keys[] = {
+         "<key>com.apple.bluetoothd</key>",
+         "<key>com.apple.wifid</key>",
++        "<key>com.apple.BTServer.avrcp</key>",
++        "<key>com.apple.BTServer.le</key>",
++        "<key>com.apple.BTServer.map</key>",
++        "<key>com.apple.BTServer.pbap</key>",
++        "<key>com.apple.BluetoothUIService</key>",
++        "<key>com.apple.bluetoothuserd</key>",
++        "<key>com.apple.mobile.lockdown</key>",
+     };
+     static const size_t key_lens[] = {
+         sizeof("<key>com.apple.bluetoothd</key>") - 1,
+         sizeof("<key>com.apple.wifid</key>") - 1,
++        sizeof("<key>com.apple.BTServer.avrcp</key>") - 1,
++        sizeof("<key>com.apple.BTServer.le</key>") - 1,
++        sizeof("<key>com.apple.BTServer.map</key>") - 1,
++        sizeof("<key>com.apple.BTServer.pbap</key>") - 1,
++        sizeof("<key>com.apple.BluetoothUIService</key>") - 1,
++        sizeof("<key>com.apple.bluetoothuserd</key>") - 1,
++        sizeof("<key>com.apple.mobile.lockdown</key>") - 1,
+     };
+     uint8_t diag_head[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+     char diag_text[97] = {0};
+@@ -10020,8 +10070,7 @@
+     if (diag_rd) { error = diag_rd; goto done; }
+     for (unsigned i = 0; i < 8 && i < size; ++i) diag_head[i] = bytes[i];
+     diag_after = picasso_jobs_match(bytes, (size_t)size, picasso_jobs_after_sha);
+-    if (diag_after) goto done;   /* already migrated: success, no change */
+-    diag_before = picasso_jobs_match(bytes, (size_t)size, picasso_jobs_before_sha);
++    diag_before = 0;
+     for (unsigned i = 0; i < 96 && i < size; ++i) {
+         uint8_t ch = bytes[i];
+         diag_text[i] = (ch >= 32 && ch < 127) ? (char)ch : '.';
+@@ -10047,7 +10096,7 @@
+          * every other byte stays exactly where it was. */
+         diag_form = 2;
+         if (!picasso_jobs_policy_ok(bytes, (size_t)size)) { error = EINVAL; goto done; }
+-        for (unsigned i = 0; i < 2; ++i) {
++        for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+             error = picasso_jobs_release_key(bytes, &size,
+                 keys[i], key_lens[i], &diag_removed);
+             if (error) goto done;
+@@ -10133,6 +10182,209 @@
+         "/usr/lib/dyld", library, &stage, &status);
+     printf("PICASSO_INJECT view stage=%d error=%d path=%s\n", stage, status, library);
+ }
++
++extern int bindfs_getbackingvnode(vnode_t, vnode_t *);
++static vnode_t picasso_bt_runtime_vnodes[2];
++
++static int
++picasso_dir_exact(vnode_t vp, vfs_context_t ctx, const char *const *names, unsigned count)
++{
++    char *buffer = kalloc_data(4096, Z_WAITOK);
++    uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++    int error = uio ? 0 : ENOMEM, eof = 0;
++    unsigned found = 0;
++    for (unsigned batch = 0; !error && !eof && batch < 4; ++batch) {
++        uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++        error = uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
++        int entries = 0;
++        if (!error) error = VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx);
++        if (error) break;
++        size_t used = 4096 - uio_resid(uio), at = 0;
++        const size_t header = offsetof(struct dirent, d_name);
++        while (at < used) {
++            if (used - at <= header) { error = EIO; break; }
++            const struct dirent *entry = (const struct dirent *)(buffer + at);
++            if (entry->d_reclen <= header || entry->d_reclen > used - at ||
++                entry->d_namlen >= entry->d_reclen - header || entry->d_name[entry->d_namlen]) {
++                error = EIO; break;
++            }
++            int dot = entry->d_namlen == 1 && entry->d_name[0] == '.';
++            int dotdot = entry->d_namlen == 2 && !memcmp(entry->d_name, "..", 2);
++            if (!dot && !dotdot) {
++                unsigned i = 0;
++                for (; i < count; ++i)
++                    if (strlen(names[i]) == entry->d_namlen && !memcmp(entry->d_name, names[i], entry->d_namlen)) break;
++                if (i == count || (found & (1u << i))) { error = EINVAL; break; }
++                found |= 1u << i;
++            }
++            at += entry->d_reclen;
++        }
++        if (!used && !eof) error = EIO;
++    }
++    if (!error && (!eof || found != ((1u << count) - 1))) error = EINVAL;
++    if (uio) uio_free(uio);
++    if (buffer) kfree_data(buffer, 4096);
++    return error;
++}
++
++static int
++picasso_bt_runtime_file(vnode_t vp, unsigned index, vfs_context_t ctx)
++{
++    struct vnode_attr va;
++    VATTR_INIT(&va);
++    VATTR_WANTED(&va, va_mode); VATTR_WANTED(&va, va_uid); VATTR_WANTED(&va, va_gid);
++    VATTR_WANTED(&va, va_nlink); VATTR_WANTED(&va, va_data_size);
++    if (index >= 2 || !vp || vnode_vtype(vp) != VREG || !picasso_bt_runtime_sizes[index]) return EAUTH;
++    int error = vnode_getattr(vp, &va, ctx);
++    if (error) return error;
++    if (!VATTR_IS_SUPPORTED(&va, va_mode) || !VATTR_IS_SUPPORTED(&va, va_uid) ||
++        !VATTR_IS_SUPPORTED(&va, va_gid) || !VATTR_IS_SUPPORTED(&va, va_nlink) ||
++        !VATTR_IS_SUPPORTED(&va, va_data_size) || va.va_uid || va.va_gid ||
++        (va.va_mode & 07777) != 0755 || va.va_nlink != 1 ||
++        va.va_data_size != picasso_bt_runtime_sizes[index]) return EAUTH;
++    uint8_t *buffer = kalloc_data(4096, Z_WAITOK);
++    if (!buffer) return ENOMEM;
++    SHA256_CTX sha; uint8_t digest[32];
++    SHA256_Init(&sha);
++    for (uint64_t at = 0; !error && at < va.va_data_size; ) {
++        int count = (int)(va.va_data_size - at < 4096 ? va.va_data_size - at : 4096), resid = 0;
++        error = vn_rdwr(UIO_READ, vp, (caddr_t)buffer, count, (off_t)at, UIO_SYSSPACE,
++            IO_NOAUTH, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++        if (!error && resid) error = EIO;
++        if (!error) SHA256_Update(&sha, buffer, count);
++        at += count;
++    }
++    SHA256_Final(digest, &sha);
++    kfree_data(buffer, 4096);
++    if (!error && memcmp(digest, picasso_bt_runtime_hashes[index], sizeof(digest))) error = EAUTH;
++    return error;
++}
++
++int
++picasso_bt_runtime_auth(vnode_t vp, vfs_context_t ctx)
++{
++    if (!os_atomic_load(&picasso_bt_runtime_ready, acquire)) return EAUTH;
++    if (!vp || !ctx || vnode_vtype(vp) != VREG || picasso_bt_addon_mask != 0x1ff ||
++        native_gpu_addon_failed || native_gpu_addon_error) return EAUTH;
++    mount_t mp = vnode_mount(vp), root = rootvnode ? vnode_mount(rootvnode) : NULL;
++    if (!mp || !root || !(vfs_flags(mp) & MNT_RDONLY) || !(vfs_flags(root) & MNT_RDONLY) ||
++        strcmp(vfs_statfs(mp)->f_fstypename, "bindfs") ||
++        strcmp(vfs_statfs(mp)->f_mntonname, "/usr/sbin") ||
++        strcmp(vfs_statfs(mp)->f_mntfromname, "/private/var/ngpu/bluetooth-bin") ||
++        strcmp(vfs_statfs(root)->f_fstypename, "apfs")) return EAUTH;
++    vnode_t device = vfs_devvp(root);
++    if (!device) return EAUTH;
++    dev_t dev = vnode_specrdev(device);
++    bool owner = native_verified_block_root_authorized(dev);
++    vnode_put(device);
++    if (!owner) return EAUTH;
++    vnode_t lower = NULLVP;
++    int error = bindfs_getbackingvnode(vp, &lower);
++    if (error) return error;
++    unsigned index = 0;
++    for (; index < 2; ++index) if (lower == picasso_bt_runtime_vnodes[index]) break;
++    error = index < 2 ? picasso_bt_runtime_file(lower, index, ctx) : EAUTH;
++    vnode_put(lower);
++    static unsigned reports;
++    unsigned ticket = os_atomic_inc_orig(&reports, relaxed);
++    if (ticket < 8) printf("PICASSO_BT launch identity=%u error=%d\n", index, error);
++    return error;
++}
++
++extern void picasso_bt_runtime_result(int) __attribute__((weak_import));
++static void
++picasso_bluetooth_mount(proc_t p, user_addr_t scratch)
++{
++    if (picasso_bt_addon_mask != 0x1ff) {
++        printf("PICASSO_BT runtime absent mask=%x\n", picasso_bt_addon_mask);
++        if (picasso_bt_runtime_result) picasso_bt_runtime_result(ENOENT);
++        return;
++    }
++    int error = native_gpu_addon_error;
++    if (!error && native_gpu_addon_failed) error = EIO;
++    vfs_context_t ctx = vfs_context_current();
++    const char *ui_names[] = {"PicassoBTType0.dylib", "PicassoBTAudio.dylib"};
++    const char *ui_paths[] = {"/private/var/ngpu/bluetooth-lib",
++        "/private/var/ngpu/bluetooth-lib/PicassoBTType0.dylib", "/private/var/ngpu/bluetooth-lib/PicassoBTAudio.dylib"};
++    for (unsigned i = 0; !error && i < 3; ++i) {
++        vnode_t vp = NULLVP;
++        error = vnode_lookup(ui_paths[i], VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++        if (error) break;
++        if (vnode_vtype(vp) != (i ? VREG : VDIR)) error = EINVAL;
++        if (!error && !i) error = picasso_dir_exact(vp, ctx, ui_names, 2);
++        struct vnode_attr va; VATTR_INIT(&va);
++        VATTR_SET(&va, va_mode, i ? 0644 : 0755); VATTR_SET(&va, va_uid, 0); VATTR_SET(&va, va_gid, 0);
++        if (!error) error = vnode_setattr(vp, &va, ctx);
++        VATTR_INIT(&va);
++        VATTR_WANTED(&va, va_mode); VATTR_WANTED(&va, va_uid); VATTR_WANTED(&va, va_gid);
++        if (!error) error = vnode_getattr(vp, &va, ctx);
++        if (!error && (!VATTR_IS_SUPPORTED(&va, va_mode) || !VATTR_IS_SUPPORTED(&va, va_uid) ||
++            !VATTR_IS_SUPPORTED(&va, va_gid) || va.va_uid || va.va_gid ||
++            (va.va_mode & 07777) != (i ? 0644U : 0755U))) error = EPERM;
++        vnode_put(vp);
++    }
++    int ui_prep = error;
++    volatile int ui_stage = 0, ui_status = -1;
++    if (!error) {
++        static const char ui_src[] = "/private/var/ngpu/bluetooth-lib", ui_dst[] = "/usr/lib";
++        native_gpu_addon_mount(p, scratch, 0xc00, ui_src, sizeof(ui_src), ui_dst, sizeof(ui_dst),
++            "/usr/lib/dyld", "/usr/lib/PicassoBTType0.dylib", &ui_stage, &ui_status);
++        if (ui_stage != 5 || ui_status) error = ui_status ? ui_status : EIO;
++    }
++    vnode_t btaudio = NULLVP;
++    if (!error) error = vnode_lookup("/usr/lib/PicassoBTAudio.dylib", VNODE_LOOKUP_NOFOLLOW, &btaudio, ctx);
++    if (btaudio) { if (vnode_vtype(btaudio) != VREG) error = EINVAL; vnode_put(btaudio); }
++
++    const char *names[] = {"bluetoothd", "BlueTool"};
++    const char *paths[] = {"/private/var/ngpu/bluetooth-bin",
++        "/private/var/ngpu/bluetooth-bin/bluetoothd", "/private/var/ngpu/bluetooth-bin/BlueTool"};
++    for (unsigned i = 0; !error && i < 3; ++i) {
++        vnode_t vp = NULLVP;
++        error = vnode_lookup(paths[i], VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++        if (error) break;
++        if (vnode_vtype(vp) != (i ? VREG : VDIR)) error = EINVAL;
++        if (!error && !i) error = picasso_dir_exact(vp, ctx, names, 2);
++        struct vnode_attr va; VATTR_INIT(&va);
++        VATTR_SET(&va, va_mode, 0755); VATTR_SET(&va, va_uid, 0); VATTR_SET(&va, va_gid, 0);
++        if (!error) error = vnode_setattr(vp, &va, ctx);
++        VATTR_INIT(&va);
++        VATTR_WANTED(&va, va_mode); VATTR_WANTED(&va, va_uid); VATTR_WANTED(&va, va_gid); VATTR_WANTED(&va, va_nlink);
++        if (!error) error = vnode_getattr(vp, &va, ctx);
++        if (!error && (!VATTR_IS_SUPPORTED(&va, va_mode) || !VATTR_IS_SUPPORTED(&va, va_uid) ||
++            !VATTR_IS_SUPPORTED(&va, va_gid) || !VATTR_IS_SUPPORTED(&va, va_nlink) ||
++            va.va_uid || va.va_gid || (va.va_mode & 07777) != 0755 || (i && va.va_nlink != 1))) error = EPERM;
++        vnode_put(vp);
++    }
++    int bin_prep = error;
++    volatile int stage = 0, status = -1;
++    if (!error) {
++        static const char source[] = "/private/var/ngpu/bluetooth-bin", point[] = "/usr/sbin";
++        native_gpu_addon_mount(p, scratch, 0xc00, source, sizeof(source), point, sizeof(point),
++            "/usr/sbin/notifyd", "/usr/sbin/bluetoothd", &stage, &status);
++        if (stage != 5 || status) error = status ? status : EIO;
++    }
++    vnode_t pinned[2] = {NULLVP, NULLVP};
++    for (unsigned i = 0; !error && i < 2; ++i) {
++        vnode_t vp = NULLVP;
++        error = vnode_lookup(paths[i + 1], VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++        if (!error) error = picasso_bt_runtime_file(vp, i, ctx);
++        if (!error) { error = vnode_ref(vp); if (!error) pinned[i] = vp; }
++        if (vp) vnode_put(vp);
++    }
++    if (!error) {
++        picasso_bt_runtime_vnodes[0] = pinned[0]; picasso_bt_runtime_vnodes[1] = pinned[1];
++        os_atomic_store(&picasso_bt_runtime_ready, 1, release);
++    } else {
++        for (unsigned i = 0; i < 2; ++i) if (pinned[i]) vnode_rele(pinned[i]);
++    }
++    printf("PICASSO_BT runtime identity sizes=%llu/%llu ready=%u\n",
++        (unsigned long long)picasso_bt_runtime_sizes[0],
++        (unsigned long long)picasso_bt_runtime_sizes[1],
++        os_atomic_load(&picasso_bt_runtime_ready, acquire));
++    printf("PICASSO_BT runtime mask=%x ui_prep=%d ui=%d/%d bin_prep=%d binaries=%d/%d error=%d\n",
++        picasso_bt_addon_mask, ui_prep, ui_stage, ui_status, bin_prep, stage, status, error);
++    if (picasso_bt_runtime_result) picasso_bt_runtime_result(error);
++}
+ #endif
+ 
+ 
+@@ -10215,6 +10467,7 @@
+ #if DEVELOPMENT || DEBUG
+ 	if (!error) native_picasso_apps_mount(p, scratch);
+ 	if (!error) picasso_ui_library_mount(p, scratch);
++	if (!error) picasso_bluetooth_mount(p, scratch);
+ 	if (!error) picasso_ifnamer_mount(p, scratch);
+ 	if (!error) (void)picasso_jobs_enable(p, scratch);
+ #endif
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -78,6 +78,7 @@
+ #include <sys/ubc.h>
+ #include <sys/types.h>
+ #include <sys/dirent.h>
++#include <sys/fsctl.h>
+ 
+ #include "bindfs.h"
+ 
+@@ -646,11 +647,23 @@
+ 	return error;
+ }
+ 
++/* Only the exact loader-provided Bluetooth executables have an owner
++ * identity adapter. Other ioctl operations and files retain ENOTSUP. */
++extern int picasso_bt_runtime_auth(vnode_t, vfs_context_t) __attribute__((weak_import));
++static int
++bindfs_ioctl(struct vnop_ioctl_args *args)
++{
++    if (args->a_command != FSIOC_AUTH_FS || !args->a_data || args->a_fflag ||
++        ((fsioc_auth_fs_t *)args->a_data)->authvp || !picasso_bt_runtime_auth) return ENOTSUP;
++    return picasso_bt_runtime_auth(args->a_vp, args->a_context);
++}
++
+ /*
+  * Global vfs data structures
+  */
+ 
+ static const struct vnodeopv_entry_desc bindfs_vnodeop_entries[] = {
++	{.opve_op = &vnop_ioctl_desc, .opve_impl = (vop_t)bindfs_ioctl},
+ 	{.opve_op = &vnop_default_desc, .opve_impl = (vop_t)bindfs_default},      /* default */
+ 	{.opve_op = &vnop_getattr_desc, .opve_impl = (vop_t)bindfs_getattr},      /* getattr */
+ 	{.opve_op = &vnop_open_desc, .opve_impl = (vop_t)bindfs_open},            /* open */
+--- a/bsd/skywalk/core/skywalk.c
++++ b/bsd/skywalk/core/skywalk.c
+@@ -29,6 +29,7 @@
+ #include <skywalk/os_skywalk_private.h>
+ #include <pexpert/pexpert.h>    /* for PE_parse_boot_argn */
+ #include <sys/codesign.h>       /* for csproc_get_platform_binary */
++#include <IOKit/IOBSD.h>        /* signed Boolean entitlement query */
+ #include <sys/signalvar.h>      /* for psignal_with_reason */
+ #include <sys/reason.h>
+ #include <sys/kern_memorystatus.h>
+@@ -531,6 +532,14 @@
+ #pragma unused(p)
+ 	int ret = EPERM;
+ 
++	/* The native Bluetooth A2DP user pipe is authorized by its existing
++	 * signed entitlement. Bind the grant to this exact current credential;
++	 * other privileges and delegated processes retain their normal checks. */
++	if (priv == PRIV_SKYWALK_REGISTER_USER_PIPE && p == current_proc() &&
++	    cred == kauth_cred_get() && csproc_get_platform_binary(p) &&
++	    IOTaskHasEntitlement(current_task(), "com.apple.private.skywalk.register-user-pipe"))
++		return 0;
++
+ 	if (cred != NULL) {
+ 		ret = priv_check_cred(cred, priv, 0);
+ 	}
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2564,6 +2564,23 @@
+ 
+ /* PICASSO_SERVICE_TRACE_BEGIN */
+ #if __arm64__ && (DEVELOPMENT || DEBUG)
++	{
++		static const char *const bt_boot_names[] = {"bluetoothd", "BlueTool", "bluetoothuserd"};
++		static unsigned bt_boot_exits[3];
++		for (unsigned i = 0; i < 3; ++i) {
++			if (strcmp(p->p_name, bt_boot_names[i])) continue;
++			unsigned ticket = os_atomic_load(&bt_boot_exits[i], relaxed);
++			while (ticket < 4 && !os_atomic_cmpxchg(&bt_boot_exits[i], ticket, ticket + 1, relaxed))
++				ticket = os_atomic_load(&bt_boot_exits[i], relaxed);
++			if (ticket < 4)
++				printf("PICASSO_BT_EXIT pid=%d name=%s rv=%x namespace=%u code=%llx cs=%llx\n",
++				    proc_getpid(p), p->p_name, rv,
++				    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
++				    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL,
++				    (unsigned long long)proc_getcsflags(p));
++			break;
++		}
++	}
+ 	if (!strcmp(p->p_name,"SpringBoard") || !strcmp(p->p_name,"Preferences") || !strcmp(p->p_name,"Setup")) {
+ 		static unsigned exits;
+ 		unsigned sample=picasso_pid1_trace_ticket(&exits,32);

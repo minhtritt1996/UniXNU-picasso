@@ -2359,6 +2359,77 @@ extern "C" int picasso_pas_adsp(unsigned command, uint64_t address, uint64_t byt
     if (error == -115) __atomic_store_n(&pasPoisoned, 1U, __ATOMIC_RELEASE);
     return error;
 }
+extern "C" int picasso_pas_venus(unsigned command, uint64_t address, uint64_t bytes) {
+    if (!__atomic_load_n(&pasGate, __ATOMIC_ACQUIRE) || __atomic_load_n(&pasPoisoned, __ATOMIC_ACQUIRE)) return -115;
+    PicassoPasIo io = {nullptr, adspScm, adspScmDelay}; PicassoPasReply reply = {};
+    int error = picasso_pas_execute_peripheral(&io, 9u, 0x86a00000ULL, 0x500000ULL,
+        command, address, bytes, &reply);
+    printf("PICASSO_VENUS pas command=%u error=%d a0=%x a1=%x session=%llx\n",
+        command, error, reply.a0, reply.a1, (unsigned long long)reply.a6);
+    if (error == -115) __atomic_store_n(&pasPoisoned, 1U, __ATOMIC_RELEASE);
+    return error;
+}
+extern "C" int picasso_scm_video_set_state(uint32_t state) {
+    const auto r = scmSipCall(0x4200010au, 2u, state, 0u, 0u, 0u, 0u);
+    printf("PICASSO_VENUS scm_set_state state=%u a0=%x a1=%x\n", state, r.a0, r.a1);
+    return r.a0 ? -5 : r.a1 ? -22 : 0;
+}
+
+extern "C" int picasso_rpmh_vote_venus_bcms(void) {
+    if (!rpmhEnter()) return -16;
+    Mapping rsc = {}, db = {};
+    int err = -12;
+    if (mapPhysical(kAppsRscDrv2Base, kAppsRscBytes, rsc) &&
+        mapPhysical(kRpmhCmdDbBase, kRpmhCmdDbBytes, db)) {
+        static const char *const kBcms[] = {"MM3", "MM2", "MM0", "MM1", "CN0", "SH0", "MC0"};
+        err = 0;
+        for (const char *name : kBcms) {
+            const CmdDbBcm bcm = cmdDbBcmLookup(db, name);
+            if (!bcm.found) {
+                printf("PICASSO_VENUS rpmh bcm %s addr=0 err=-2\n", name);
+                continue;
+            }
+            const uint32_t data = (1u << 30) | (1u << 29) | (kBcmVoteMax << 14) | kBcmVoteMax;
+            const int rc = sharedRscSend(rsc, 0, bcm.address, data);
+            printf("PICASSO_VENUS rpmh bcm %s addr=%x err=%d\n", name, bcm.address, rc);
+            if (rc && !err) err = rc;
+        }
+    }
+    if (db.keep) db.keep->release();
+    if (rsc.keep) rsc.keep->release();
+    rpmhLeave();
+    return err;
+}
+
+extern "C" int picasso_scm_video_mem_protect(uint32_t cpStart, uint32_t cpSize,
+    uint32_t nonPixelStart, uint32_t nonPixelSize) {
+    uint64_t session = 0;
+    ScmReply r = {};
+    unsigned retries = 0;
+    for (; retries < 64u; ++retries) {
+        const bool first = (retries == 0);
+        uint64_t pmr = 0, daif = 0;
+        if (first) {
+            __asm__ volatile("mrs %0, icc_pmr_el1" : "=r"(pmr));
+            __asm__ volatile("mrs %0, daif" : "=r"(daif));
+            __asm__ volatile("msr daifset, #2" ::: "memory");
+            __asm__ volatile("msr icc_pmr_el1, %0" :: "r"(UINT64_C(0)) : "memory");
+            __asm__ volatile("isb" ::: "memory");
+        }
+        r = scmSipCall(0x42000c08u, 4u, cpStart, cpSize, nonPixelStart, nonPixelSize, session);
+        if (first) {
+            __asm__ volatile("msr icc_pmr_el1, %0" :: "r"(pmr) : "memory");
+            __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
+            __asm__ volatile("isb" ::: "memory");
+        }
+        session = r.a6;
+        if (r.a0 != 1u) break;
+        IOSleep(1);
+    }
+    printf("PICASSO_VENUS scm_mem_protect cp=%x+%x np=%x+%x a0=%x a1=%x retries=%u\n",
+        cpStart, cpSize, nonPixelStart, nonPixelSize, r.a0, r.a1, retries);
+    return r.a0 ? -5 : (r.a1 ? -22 : 0);
+}
 
 extern "C" int native_adreno620_cp_start(void)
 {

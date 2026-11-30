@@ -209,8 +209,8 @@ get(struct apple80211req *request)
 	}
 	case 51:                                /* the regulatory domain, three bytes and a zero: kept for the get, not applied to the radio */
 		return give(request, country_code, sizeof(country_code));
-	case 5:                                 /* power save: none (the mode in req_val) */
-		request->req_val = 0;               /* APPLE80211_POWERSAVE_MODE_DISABLED */
+	case 5:                                 /* power save: APPLE80211_POWERSAVE_MODE_* */
+		request->req_val = hakios_sta_powersave_mode();
 		return 0;
 	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
 		struct {                        /* is being brought up, and iOS asks this once, early */
@@ -541,6 +541,12 @@ static int
 set(const struct apple80211req *request, char *said, size_t said_size)
 {
 	switch (request->req_type) {
+	case 5:                                 /* APPLE80211_IOC_POWERSAVE */
+		if (request->req_val < 0 || request->req_val > 4) {
+			return EINVAL;
+		}
+		snprintf(said, said_size, " (powersave: %d)", request->req_val);
+		return hakios_sta_ask_powersave(request->req_val);
 	case 20:
 		return set_join(request, said, said_size);
 	case 22:                                /* leave the network */

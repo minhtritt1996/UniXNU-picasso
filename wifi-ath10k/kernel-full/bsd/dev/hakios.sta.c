@@ -80,9 +80,11 @@ static bool sta_thread_made;
 static bool sta_calls;                          /* the thread is in a call of the station side's */
 static unsigned sta_reads;                      /* ... and so many others are in its state() */
 static bool sta_on;                             /* the radio's power, as last asked for */
+static int sta_ps_mode = 1;                     /* default: APPLE80211_POWERSAVE_MODE_80211 (Fast Dynamic PS) */
 
 /* what has been asked for and not begun */
-static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave;
+static bool asked_power, asked_power_on, asked_scan, asked_join, asked_leave, asked_ps;
+static int asked_ps_mode = 1;
 static struct hakios_sta_scan asked_scan_what;
 static struct hakios_sta_join asked_join_what;
 static struct hakios_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
@@ -113,11 +115,11 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 
 	for (;;) {
 		const struct hakios_sta_ops *ops;
-		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false;
-		int error = 0;
+		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false, do_ps = false;
+		int error = 0, ps_mode = 1;
 
 		lck_mtx_lock(&sta_lock);
-		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan)) {
+		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scan || asked_ps)) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT);
 		}
 		ops = sta_ops;
@@ -134,6 +136,10 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			join = asked_join_what;
 			bzero(&asked_join_what, sizeof(asked_join_what));
 			asked_join = false;
+		} else if (asked_ps) {
+			do_ps = true;
+			ps_mode = asked_ps_mode;
+			asked_ps = false;
 		} else {
 			do_scan = true;
 			scan = asked_scan_what;
@@ -170,6 +176,9 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			bzero(&join, sizeof(join));
 			hakios_apple80211_event(HAKIOS_STA_JOIN_DONE, error);
 			if (error == 0) {
+				if (ops->powersave != NULL) {
+					(void)ops->powersave(sta_ps_mode);
+				}
 				hakios_apple80211_event(HAKIOS_STA_LINK, 1);
 			}
 			/* a join that did not come through (a wrong passphrase) leaves things as they were: the standing network again */
@@ -180,6 +189,10 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			}
 			bzero(&fallback, sizeof(fallback));
 			lck_mtx_unlock(&sta_lock);
+		} else if (do_ps) {
+			if (ops->powersave != NULL) {
+				(void)ops->powersave(ps_mode);
+			}
 		} else if (do_scan) {
 			uint64_t now = sta_nanoseconds(), completed;
 			bool cached;
@@ -225,7 +238,7 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	if (ops == NULL) {
 		lck_mtx_lock(&sta_lock);
 		sta_ops = NULL;
-		asked_power = asked_scan = asked_join = asked_leave = false;
+		asked_power = asked_scan = asked_join = asked_leave = asked_ps = false;
 		while (sta_calls || sta_reads != 0) {
 			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_calls, THREAD_UNINT);
 		}
@@ -338,6 +351,36 @@ hakios_sta_ask_power(bool on)
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
 	return 0;
+}
+
+int
+hakios_sta_ask_powersave(int mode)
+{
+	if (mode < 0 || mode > 4) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sta_lock);
+	sta_ps_mode = mode;
+	asked_ps_mode = mode;
+	if (sta_ops != NULL) {
+		asked_ps = true;
+	}
+	lck_mtx_unlock(&sta_lock);
+	if (sta_ops != NULL) {
+		thread_wakeup((event_t)&sta_ops);
+	}
+	return 0;
+}
+
+int
+hakios_sta_powersave_mode(void)
+{
+	int mode;
+
+	lck_mtx_lock(&sta_lock);
+	mode = sta_ps_mode;
+	lck_mtx_unlock(&sta_lock);
+	return mode;
 }
 
 int
