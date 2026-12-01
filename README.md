@@ -27,16 +27,7 @@ Dự án được xây dựng bằng cách **tham khảo nhiều repository mã 
 - **Cảm biến & Định vị:** Chưa làm cảm biến (gia tốc kế, con quay hồi chuyển, tiệm cận, ánh sáng, la bàn) và GPS.
 - **Sinh trắc học & Bảo mật phần cứng:** Chưa làm cảm biến vân tay / Biometrics / SEP đầy đủ.
 - **Apple iServices:** Chưa làm Apple ID, iCloud, App Store, iMessage và FaceTime (mới có ghi chú nghiên cứu tại `docs/research/`).
-- **Âm thanh người dùng cuối:** Chưa hoàn thiện phát/thu qua hệ thống `mediaserverd` / AudioQueue và chưa kiểm chứng âm thanh phát ra thực tế bằng tai nghe/nghe trực tiếp.
-- **Bluetooth nâng cao & CLI qua SSH:** Chưa kiểm chứng ghép đôi / truyền phát âm thanh Bluetooth A2DP/HFP hoàn chỉnh; các tool CLI chạy qua `dropbear` (`pid=2`) hiện có `TASK_BOOTSTRAP_PORT = 0` nên chưa gọi trực tiếp dịch vụ XPC của `bluetoothd`.
-- **USB dữ liệu chuẩn:** Chưa làm MTP / `usbmuxd` / đồng bộ dữ liệu qua USB.
 - **Nguồn & Sleep:** Chưa tối ưu chế độ ngủ sâu (deep sleep) và thời lượng pin.
-
----
-
-## Lưu ý an toàn
-
-- **Chỉ RAM-boot (`fastboot boot <image>.img`)**, tuyệt đối **không** dùng `fastboot flash` để tránh làm hỏng phân vùng máy.
 
 ---
 
@@ -44,4 +35,3 @@ Dự án được xây dựng bằng cách **tham khảo nhiều repository mã 
 
 - UniXNU: https://github.com/UniXNU/UniXNU
 - UniXNU-picasso: https://github.com/YinCQL/UniXNU-picasso
-- uefi_picasso: https://github.com/YinCQL/uefi_picasso
